@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev_main]
+  pull_request:
+
+jobs:
+  backend:
+    name: 后端
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: apps/api/go.sum
+      - name: 依赖
+        working-directory: apps/api
+        run: go mod download
+      - name: 测试
+        working-directory: apps/api
+        run: go test ./...
+      - name: 静态检查
+        working-directory: apps/api
+        run: go vet ./...
+
+  frontend:
+    name: 前端
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: 依赖
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: 类型检查与构建
+        working-directory: apps/web
+        run: pnpm run build
+
+  guards:
+    name: 守门脚本
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - name: 依赖
+        working-directory: apps/web
+        run: pnpm install --frozen-lockfile
+      - name: 语言包一致性
+        run: node scripts/check-i18n.mjs
+      - name: 前后端口令协议互操作
+        run: node scripts/check-password-crypto.mjs
+      - name: 设置项清单三处一致
+        run: node scripts/check-settings-keys.mjs
+
+  build:
+    name: 完整构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: apps/api/go.sum
+      - name: 构建
+        run: make build VERSION=${{ github.ref_name }}
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: lc-base
+          path: bin/lc-base

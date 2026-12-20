@@ -1,0 +1,19 @@
+# 构建上下文里不需要的东西。
+#
+# 注意：**不要**忽略 `apps/api/internal/web/dist` 的 `placeholder/` 与 `.gitkeep` ——
+#    它们是 `go:embed` 的编译前提（干净 checkout 编译不过）。
+#    真实产物由 Dockerfile 从前端构建阶段拷进来，不走构建上下文。
+.git
+.github
+.idea
+.vscode
+.dev-scratch
+.worktrees
+apps/web/node_modules
+apps/web/dist
+bin
+data
+docs
+scripts
+*.swp
+.DS_Store

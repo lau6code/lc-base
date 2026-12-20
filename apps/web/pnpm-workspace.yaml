@@ -1,0 +1,10 @@
+# pnpm 10+ 默认不执行依赖的安装脚本，构建脚本要先在这里显式批准。
+#
+# esbuild：安装脚本负责落地与当前平台匹配的可执行文件。
+# vue-demi：安装脚本按当前 vue 版本切换其 shim。
+#
+# 不批准的话 `pnpm install` 直接以 ERR_PNPM_IGNORED_BUILDS 退出 1，
+# `make build-web` 的 `pnpm install --frozen-lockfile` 也就过不去。
+allowBuilds:
+  esbuild: true
+  vue-demi: true

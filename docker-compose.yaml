@@ -1,0 +1,43 @@
+services:
+  lc-base:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      # 官方 Go 代理不可达时换一个：
+      args:
+        GOPROXY: "https://goproxy.cn,direct"
+        VERSION: "v1.0.0"
+        DOCS_URL: "https://base.docs.lau6code.com"
+    image: cr.lau6code.com/lau6code/lc-base:v1.0.0
+    container_name: lc-base
+    restart: unless-stopped
+    ports:
+      - "8083:8082"
+    # environment:
+      # 注意：生产环境把 public_url 改成实际对外地址。
+      # LC_PUBLIC_URL: "http://localhost:8082"
+      # 可选：交给环境变量钉死的项（设置页里会显示为只读）
+      # LC_LOGGING_LEVEL: "info"
+      # LC_CACHE_DRIVER: "redis"
+      # LC_REDIS_HOST: "redis"
+      # LC_REDIS_PORT: "6379"
+      # LC_DB_DRIVER: "postgres"
+      # LC_DB_HOST: "postgres"
+      # LC_DB_PORT: "5432"
+      # LC_DB_USERNAME: "user"
+      # LC_DB_PASSWORD: "pass"
+      # LC_DB_NAME: "lcbase"
+      # LC_DB_SSL_MODE: "disable"
+    volumes:
+      # 绑定挂载：实例的数据库、配置、上传的文件都在工作区的 ./data 下，
+      # 清理工作区时不能删这个目录（见 AGENTS.md）。
+      - ./data:/data
+    healthcheck:
+      # 用 curl：镜像里装的是 curl（Dockerfile 的 HEALTHCHECK 也是 curl），
+      # 镜像里没有 wget，写 wget 会让容器永远 unhealthy。
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8082/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+

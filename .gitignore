@@ -1,0 +1,31 @@
+# 构建产物
+/bin/
+/apps/web/dist/
+/apps/web/node_modules/
+# go build ./... 在模块目录下的默认输出
+/apps/api/lc-base
+
+# 前端产物嵌入目录：真实产物不入库，只留占位文件
+# （go:embed 要求目录非空，占位文件不能删）
+/apps/api/internal/web/dist/*
+!/apps/api/internal/web/dist/placeholder/
+!/apps/api/internal/web/dist/.gitkeep
+
+# 临时脚本与验证数据
+/.dev-scratch/
+
+# Superdesign 设计工具的本地上下文（仓库分析、设计系统、临时模板）
+/.superdesign/
+
+# 隔离工作区（并行 agent 的独立 checkout）
+/.worktrees/
+
+# 本地运行数据（**不要**把持久数据放在仓库工作区里）
+/data/
+
+# 编辑器与系统
+.idea/
+.vscode/
+.DS_Store
+*.swp
+/apps/api/data/

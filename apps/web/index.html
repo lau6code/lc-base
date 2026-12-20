@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      系统标题由后端在返回 index.html 时写入（见 server/handlers_static.go）。
+      注意：这里的值只是**构建期默认值**：真正的标题在运行期由设置项 core.system_title 决定。
+    -->
+    <meta name="system-title" content="lc-base" />
+    <title>lc-base</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
