@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/lau6code/lc-base/apps/api/internal/domain"
 	"github.com/lau6code/lc-base/apps/api/internal/service/faults"
@@ -59,7 +59,8 @@ func NewFileService(o FileServiceOptions) *FileService {
 	return s
 }
 
-// Upload 先建 files 行、再写字节、最后回填大小与摘要：db 后端字节挂在 file_id 上，建行与写字节之间的短暂不一致由失败时删行兜住。
+// Upload 先写字节再建文件行：每次上传都建自己的文件行，文件名与属主各自独立，
+// 字节按内容寻址，同一份内容在后端里只落一份。
 func (s *FileService) Upload(ctx context.Context, filename, contentType string, r io.Reader, size int64, uploadedBy int64) (*domain.File, error) {
 	if s.initErr != nil {
 		return nil, s.initErr
@@ -87,37 +88,28 @@ func (s *FileService) Upload(ctx context.Context, filename, contentType string, 
 		return nil, errors.New("当前存储后端是空的")
 	}
 
-	// 对象键由服务端生成，文件名只作元数据。
-	key := storage.GenerateKey(time.Now())
+	blob, err := st.Put(ctx, r, size, storage.PutMeta{ActorID: &uploadedBy})
+	if err != nil {
+		return nil, fmt.Errorf("写文件 %q 的内容: %w", filename, err)
+	}
 
 	row := &domain.File{
-		StorageKey:     key,
+		StorageKey:     blob.Key,
 		Backend:        st.Driver(),
 		Filename:       filename,
 		ContentType:    contentType,
-		SizeBytes:      0,
-		ChecksumSHA256: "",
+		SizeBytes:      blob.Size,
+		ChecksumSHA256: blob.ChecksumSHA256,
 		CreatedBy:      &uploadedBy,
 		UpdatedBy:      &uploadedBy,
 	}
 	if err := s.db.CreateFile(ctx, row, &uploadedBy); err != nil {
+		// 字节已经写进去却没有文件行指着它，不能删：另一次上传同样的内容可能刚好
+		// 建了行指着这份字节，删了别人的文件就读不出来。这份字节交给清理孤儿对象回收。
+		s.logger.Error("上传失败后字节没有文件行引用，交由清理孤儿对象回收",
+			"key", blob.Key, "err", err)
 		return nil, fmt.Errorf("建文件行: %w", err)
 	}
-
-	// FileID 必填（db 后端靠它挂字节）；SkipMetadata 留 false 使内容与元数据同事务更新。
-	checksum, err := st.Put(ctx, key, r, size, storage.PutMeta{FileID: row.ID, ActorID: &uploadedBy})
-	if err != nil {
-		return nil, s.abortUpload(ctx, st, key, row.ID, false, fmt.Errorf("写文件 %q 的内容: %w", filename, err))
-	}
-
-	// 必须回填真实大小与摘要，否则迁移会因空摘要与源数据不符而中止。
-	if err := s.db.UpdateFileMeta(ctx, row.ID, size, checksum, &uploadedBy); err != nil {
-		return nil, s.abortUpload(ctx, st, key, row.ID, true, fmt.Errorf("回填文件 %d 的元数据: %w", row.ID, err))
-	}
-
-	row.SizeBytes = size
-	row.ChecksumSHA256 = checksum
-	row.UpdatedAt = row.CreatedAt
 	return row, nil
 }
 
@@ -167,7 +159,8 @@ func (s *FileService) List(ctx context.Context, page, pageSize int, createdBy *i
 	return files, total, nil
 }
 
-// Delete 删除文件（仅本人或管理员）；先删字节再删元数据，字节失败不删元数据。
+// Delete 删除文件（仅本人或管理员）；先删文件行再删字节。
+// 引用数在删行的事务里数，删完没有别的文件行指着这份字节时才删，不会删掉别人还在用的。
 func (s *FileService) Delete(ctx context.Context, id int64, actor *domain.User) error {
 	if s.initErr != nil {
 		return s.initErr
@@ -186,11 +179,21 @@ func (s *FileService) Delete(ctx context.Context, id int64, actor *domain.User) 
 	if err != nil {
 		return err
 	}
-	if err := st.Delete(ctx, f.StorageKey); err != nil {
-		return fmt.Errorf("删文件 %d 的内容: %w", id, err)
-	}
-	if err := s.db.DeleteFile(ctx, id); err != nil {
+	release, err := s.db.DeleteFile(ctx, id)
+	if err != nil {
 		return fmt.Errorf("删文件 %d 的元数据: %w", id, err)
+	}
+	if !release {
+		return nil
+	}
+	if err := st.Delete(ctx, f.StorageKey); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// 字节本来就不在：想删的已经没了，不算失败。
+			return nil
+		}
+		// 元数据已删、字节没删：这份字节没有文件行引用，清理孤儿对象能回收。
+		return fmt.Errorf("文件 %d 的元数据已删，但字节 %q 清理失败（清理孤儿对象可回收）: %w",
+			id, f.StorageKey, err)
 	}
 	return nil
 }
@@ -226,22 +229,6 @@ func (s *FileService) backendFor(backend string) (storage.Storage, error) {
 		return nil, fmt.Errorf("取 %q 后端的存储: 句柄是空的", backend)
 	}
 	return st, nil
-}
-
-// abortUpload 清理上传失败后的残留；bytesWritten 为真才删对象，清理用独立 context 保证请求取消后仍执行。
-func (s *FileService) abortUpload(ctx context.Context, st storage.Storage, key string, id int64, bytesWritten bool, cause error) error {
-	cleanupCtx := context.WithoutCancel(ctx)
-	if bytesWritten {
-		if err := st.Delete(cleanupCtx, key); err != nil {
-			s.logger.Error("上传失败后删除后端对象失败", "key", key, "file_id", id, "err", err)
-			cause = errors.Join(cause, fmt.Errorf("清理失败上传的对象 %q: %w", key, err))
-		}
-	}
-	if err := s.db.DeleteFile(cleanupCtx, id); err != nil {
-		s.logger.Error("上传失败后删除文件行失败", "file_id", id, "err", err)
-		cause = errors.Join(cause, fmt.Errorf("清理失败上传的文件行 %d: %w", id, err))
-	}
-	return cause
 }
 
 // validateFileName 挡住路径分隔符：文件名会原样回显，外观像路径易误导。

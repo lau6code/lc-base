@@ -13,6 +13,9 @@ import (
 var fileColumns = "f.id, f.storage_key, f.backend, f.filename, f.content_type, " +
 	"f.size_bytes, f.checksum_sha256, f.created_at, f.updated_at, " + actorColumns("f")
 
+// backendDB 是把字节存在数据库里的后端名，它的字节是 file_contents 的一行。
+const backendDB = "db"
+
 var fileFrom = " FROM files f" + actorFrom("f")
 
 // 建文件元数据行。
@@ -37,17 +40,6 @@ func (d *DB) CreateFile(ctx context.Context, f *domain.File, actorID *int64) err
 	return nil
 }
 
-// 回填上传后的真实大小与摘要；不填的话迁移工具会拿空摘要比对而误判源数据损坏。
-func (d *DB) UpdateFileMeta(ctx context.Context, id int64, sizeBytes int64, checksumSHA256 string, actorID *int64) error {
-	res, err := d.Exec(ctx,
-		`UPDATE files SET size_bytes = ?, checksum_sha256 = ?, updated_at = ?, updated_by = ? WHERE id = ?`,
-		sizeBytes, checksumSHA256, Now(), nullInt64(actorID), id)
-	if err != nil {
-		return fmt.Errorf("更新文件 %d 的元数据: %w", id, err)
-	}
-	return checkUpdated(ctx, d, res, "files", id)
-}
-
 func (d *DB) FileByID(ctx context.Context, id int64) (*domain.File, error) {
 	row := d.QueryRow(ctx, `SELECT `+fileColumns+fileFrom+` WHERE f.id = ?`, id)
 	f, err := scanFile(row.Scan)
@@ -56,19 +48,6 @@ func (d *DB) FileByID(ctx context.Context, id int64) (*domain.File, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("按 id 查文件 %d: %w", id, err)
-	}
-	return f, nil
-}
-
-// 按对象键查文件（db 后端用它把 storage_key 换算成 file_id）。
-func (d *DB) FileByStorageKey(ctx context.Context, key string) (*domain.File, error) {
-	row := d.QueryRow(ctx, `SELECT `+fileColumns+fileFrom+` WHERE f.storage_key = ?`, key)
-	f, err := scanFile(row.Scan)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("按 storage_key 查文件 %q: %w", key, err)
 	}
 	return f, nil
 }
@@ -111,101 +90,154 @@ func (d *DB) ListFiles(ctx context.Context, page, pageSize int, createdBy *int64
 	return out, total, nil
 }
 
-// 删文件元数据并清理内容与迁移暂存。显式清单是不依赖外键配置的兜底，
-// 须覆盖所有引用 files(id) 的表；暂存不清会让 ListStagedFiles 返回已删文件。
-func (d *DB) DeleteFile(ctx context.Context, id int64) error {
+// 删文件元数据，并按引用数决定这份字节还要不要留。
+// 引用数在同一个事务里数：并发删两个共享同一份字节的文件行时，要么有一边数到归零把字节删掉，
+// 要么两边都数到对方——那份字节没有文件行引用了，清理孤儿对象能回收。
+// db 后端的字节是 file_contents 那一行，跟文件行同事务删掉；local/s3 的字节事务提交后由调用方删。
+func (d *DB) DeleteFile(ctx context.Context, id int64) (releaseBytes bool, err error) {
 	tx, err := d.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("开启事务: %w", err)
+		return false, fmt.Errorf("开启事务: %w", err)
+	}
+	// 后端决定字节归谁、引用数按哪个键数。
+	var backend, storageKey, checksum string
+	err = tx.QueryRow(ctx, `SELECT backend, storage_key, checksum_sha256 FROM files WHERE id = ?`, id).
+		Scan(&backend, &storageKey, &checksum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, rollbackTx(tx, ErrNotFound)
+	}
+	if err != nil {
+		return false, rollbackTx(tx, fmt.Errorf("取文件 %d 的后端与键: %w", id, err))
 	}
 	for _, c := range []struct {
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM file_contents WHERE file_id = ?`, []any{id}},
 		{`DELETE FROM file_migration_staging WHERE file_id = ?`, []any{id}},
 		{`UPDATE users SET avatar_file_id = NULL WHERE avatar_file_id = ?`, []any{id}},
 		{`DELETE FROM site_icon WHERE file_id = ?`, []any{id}},
 	} {
 		if _, err := tx.Exec(ctx, c.sql, c.args...); err != nil {
-			return rollbackTx(tx, fmt.Errorf("删文件 %d 的关联数据: %w", id, err))
+			return false, rollbackTx(tx, fmt.Errorf("删文件 %d 的关联数据: %w", id, err))
 		}
 	}
 	res, err := tx.Exec(ctx, `DELETE FROM files WHERE id = ?`, id)
 	if err != nil {
-		return rollbackTx(tx, fmt.Errorf("删文件 %d: %w", id, err))
+		return false, rollbackTx(tx, fmt.Errorf("删文件 %d: %w", id, err))
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return rollbackTx(tx, fmt.Errorf("删文件 %d: 取影响行数: %w", id, err))
+		return false, rollbackTx(tx, fmt.Errorf("删文件 %d: 取影响行数: %w", id, err))
 	}
 	if n == 0 {
-		return rollbackTx(tx, ErrNotFound)
+		return false, rollbackTx(tx, ErrNotFound)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交事务: %w", err)
-	}
-	return nil
-}
-
-// file_contents 写入/覆盖 SQL；两个 Put 共用，避免列清单漂移。
-func fileContentUpsertSQL(d Dialect) string {
-	return d.UpsertOverwrite("file_contents", "file_id",
-		[]string{"file_id", "data", "checksum_sha256", "created_at", "created_by", "updated_at", "updated_by"},
-		[]string{"data", "checksum_sha256", "updated_at", "updated_by"},
-		Placeholders(7))
-}
-
-// 写入数据库后端字节；内容与元数据须同事务，否则 size_bytes 会不一致。
-func (d *DB) PutFileContent(ctx context.Context, fileID int64, data []byte, checksum string, actorID *int64) error {
-	tx, err := d.Begin(ctx)
+	refs, err := countFileRefs(ctx, tx, backend, storageKey, checksum)
 	if err != nil {
-		return fmt.Errorf("开启事务: %w", err)
+		return false, rollbackTx(tx, err)
 	}
-	now := Now()
-	if _, err := tx.Exec(ctx, fileContentUpsertSQL(tx.Dialect), fileID, data, checksum, now, nullInt64(actorID), now, nullInt64(actorID)); err != nil {
-		return rollbackTx(tx, fmt.Errorf("写文件 %d 的内容: %w", fileID, err))
-	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE files SET size_bytes = ?, checksum_sha256 = ?, updated_at = ?, updated_by = ? WHERE id = ?`,
-		int64(len(data)), checksum, now, nullInt64(actorID), fileID); err != nil {
-		return rollbackTx(tx, fmt.Errorf("更新文件 %d 的元数据: %w", fileID, err))
+	if refs == 0 {
+		if backend == backendDB {
+			if _, err := tx.Exec(ctx, `DELETE FROM file_contents WHERE checksum_sha256 = ?`, checksum); err != nil {
+				return false, rollbackTx(tx, fmt.Errorf("删内容 %s: %w", checksum, err))
+			}
+		} else {
+			releaseBytes = true
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交事务: %w", err)
+		return false, fmt.Errorf("提交事务: %w", err)
 	}
-	return nil
+	return releaseBytes, nil
 }
 
-// 只写字节不动 files 行（迁移阶段 1 要求失败时 files 表不变）；单条 upsert 原子，无需事务。
-func (d *DB) PutFileContentOnly(ctx context.Context, fileID int64, data []byte, checksum string, actorID *int64) error {
+// 还有几个文件行指着这份字节。db 后端按内容摘要算（字节就是按摘要存的），
+// 别的后端按 (后端, 键) 算——同名键在不同后端不是同一个对象。
+func countFileRefs(ctx context.Context, tx *Tx, backend, storageKey, checksum string) (int, error) {
+	query := `SELECT COUNT(*) FROM files WHERE backend = ? AND storage_key = ?`
+	args := []any{backend, storageKey}
+	if backend == backendDB {
+		query = `SELECT COUNT(*) FROM files WHERE backend = ? AND checksum_sha256 = ?`
+		args = []any{backend, checksum}
+	}
+	var n int
+	if err := tx.QueryRow(ctx, query, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("统计文件 %q 的字节引用: %w", storageKey, err)
+	}
+	return n, nil
+}
+
+// 写入数据库后端的字节；同一份内容只存一份。
+// 返回 false 表示这份字节此前已经在库里，本次没有重复写。
+func (d *DB) PutFileContent(ctx context.Context, checksum string, data []byte, actorID *int64) (bool, error) {
 	now := Now()
-	if _, err := d.Exec(ctx, fileContentUpsertSQL(d.Dialect()), fileID, data, checksum, now, nullInt64(actorID), now, nullInt64(actorID)); err != nil {
-		return fmt.Errorf("写文件 %d 的内容: %w", fileID, err)
+	_, err := d.Exec(ctx,
+		`INSERT INTO file_contents
+		(checksum_sha256, data, created_at, created_by, updated_at, updated_by)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		checksum, data, now, nullInt64(actorID), now, nullInt64(actorID))
+	if err != nil {
+		if IsDuplicate(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("写内容 %s: %w", checksum, err)
 	}
-	return nil
+	return true, nil
 }
 
-func (d *DB) GetFileContent(ctx context.Context, fileID int64) ([]byte, error) {
+func (d *DB) GetFileContent(ctx context.Context, checksum string) ([]byte, error) {
 	var data []byte
-	err := d.QueryRow(ctx, `SELECT data FROM file_contents WHERE file_id = ?`, fileID).Scan(&data)
+	err := d.QueryRow(ctx, `SELECT data FROM file_contents WHERE checksum_sha256 = ?`, checksum).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("读文件 %d 的内容: %w", fileID, err)
+		return nil, fmt.Errorf("读内容 %s: %w", checksum, err)
 	}
 	return data, nil
 }
 
-func (d *DB) DeleteFileContent(ctx context.Context, fileID int64) error {
-	res, err := d.Exec(ctx, `DELETE FROM file_contents WHERE file_id = ?`, fileID)
+func (d *DB) FileContentSize(ctx context.Context, checksum string) (int64, error) {
+	var size int64
+	err := d.QueryRow(ctx, `SELECT LENGTH(data) FROM file_contents WHERE checksum_sha256 = ?`, checksum).Scan(&size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
 	if err != nil {
-		return fmt.Errorf("删文件 %d 的内容: %w", fileID, err)
+		return 0, fmt.Errorf("取内容 %s 的大小: %w", checksum, err)
+	}
+	return size, nil
+}
+
+func (d *DB) ListFileContents(ctx context.Context) ([]string, error) {
+	rows, err := d.Query(ctx, `SELECT checksum_sha256 FROM file_contents ORDER BY checksum_sha256`)
+	if err != nil {
+		return nil, fmt.Errorf("列内容摘要: %w", err)
+	}
+	defer rows.Close()
+
+	out := []string{}
+	for rows.Next() {
+		var checksum string
+		if err := rows.Scan(&checksum); err != nil {
+			return nil, fmt.Errorf("读内容摘要: %w", err)
+		}
+		out = append(out, checksum)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历内容摘要: %w", err)
+	}
+	return out, nil
+}
+
+func (d *DB) DeleteFileContent(ctx context.Context, checksum string) error {
+	res, err := d.Exec(ctx, `DELETE FROM file_contents WHERE checksum_sha256 = ?`, checksum)
+	if err != nil {
+		return fmt.Errorf("删内容 %s: %w", checksum, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("删文件 %d 的内容: 取影响行数: %w", fileID, err)
+		return fmt.Errorf("删内容 %s: 取影响行数: %w", checksum, err)
 	}
 	if n == 0 {
 		return ErrNotFound
@@ -334,7 +366,7 @@ func (d *DB) ClearMigrationStaging(ctx context.Context, runID int64) error {
 // 校验文件后端取值；mysql 5.7 只解析 CHECK 约束不执行，须在此拦住。
 func validFileBackend(backend string) error {
 	switch backend {
-	case "local", "db", "s3":
+	case "local", backendDB, "s3":
 		return nil
 	}
 	return fmt.Errorf("%w: 文件后端只能是 local / db / s3，收到 %q", ErrInvalidValue, backend)

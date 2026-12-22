@@ -605,14 +605,14 @@ func probeLocalStorage(ctx context.Context, root string) (err error) {
 			err = errors.Join(err, fmt.Errorf("关闭测试连接: %w", cerr))
 		}
 	}()
-	key := storage.GenerateKey(time.Now())
-	content := []byte("lc-base 备份配置调整连通性测试")
-	if _, err := st.Put(ctx, key, strings.NewReader(string(content)), int64(len(content)), storage.PutMeta{}); err != nil {
+	content := storage.ProbeContent("lc-base 备份配置调整连通性测试")
+	blob, err := st.Put(ctx, bytes.NewReader(content), int64(len(content)), storage.PutMeta{})
+	if err != nil {
 		return faults.NewProbeError(faults.ErrS3Unreachable, err.Error())
 	}
 	defer func() {
-		if derr := st.Delete(ctx, key); derr != nil {
-			err = errors.Join(err, fmt.Errorf("清理测试文件 %s: %w", key, derr))
+		if derr := st.Delete(ctx, blob.Key); derr != nil {
+			err = errors.Join(err, fmt.Errorf("清理测试文件 %s: %w", blob.Key, derr))
 		}
 	}()
 	return nil
@@ -649,18 +649,18 @@ func probeS3(ctx context.Context, view S3ConnView) (err error) {
 			err = errors.Join(err, fmt.Errorf("关闭测试连接: %w", cerr))
 		}
 	}()
-	key := storage.GenerateKey(time.Now())
-	content := []byte(s3ProbeContent)
-	if _, err := st.Put(ctx, key, strings.NewReader(string(content)), int64(len(content)), storage.PutMeta{}); err != nil {
+	content := storage.ProbeContent(s3ProbeContent)
+	blob, err := st.Put(ctx, bytes.NewReader(content), int64(len(content)), storage.PutMeta{})
+	if err != nil {
 		return s3ProbeError(err)
 	}
 	defer func() {
 		// 测试对象必须删掉：留着就是一条谁也说不清来源的文件。
-		if derr := st.Delete(ctx, key); derr != nil {
-			err = errors.Join(err, fmt.Errorf("清理测试对象 %s: %w", key, derr))
+		if derr := st.Delete(ctx, blob.Key); derr != nil {
+			err = errors.Join(err, fmt.Errorf("清理测试对象 %s: %w", blob.Key, derr))
 		}
 	}()
-	rc, err := st.Get(ctx, key)
+	rc, err := st.Get(ctx, blob.Key)
 	if err != nil {
 		return s3ProbeError(err)
 	}

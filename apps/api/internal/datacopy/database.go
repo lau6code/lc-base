@@ -36,7 +36,7 @@ var copyTables = []tableSpec{
 	{name: "user_tokens", conflictCols: []string{"id"}, primaryKey: []string{"id"}, serialID: "id"},
 	{name: "system_settings", conflictCols: []string{"key"}, primaryKey: []string{"key"}},
 	{name: "files", conflictCols: []string{"id"}, primaryKey: []string{"id"}, serialID: "id"},
-	{name: "file_contents", conflictCols: []string{"file_id"}, primaryKey: []string{"file_id"}},
+	{name: "file_contents", conflictCols: []string{"checksum_sha256"}, primaryKey: []string{"checksum_sha256"}},
 	{name: "site_icon", conflictCols: []string{"id"}, primaryKey: []string{"id"}},
 	{name: "operation_audits", conflictCols: []string{"id"}, primaryKey: []string{"id"}, serialID: "id"},
 	{name: "storage_migration_runs", conflictCols: []string{"id"}, primaryKey: []string{"id"}, serialID: "id"},

@@ -33,31 +33,44 @@ func NewLocal(root string) *Local { return &Local{root: root} }
 func (l *Local) Driver() string { return "local" }
 
 // 走原子替换：写到一半崩了不会留下半截文件。
-func (l *Local) Put(ctx context.Context, key string, r io.Reader, size int64, meta PutMeta) (string, error) {
-	path, err := l.resolve(key)
-	if err != nil {
-		return "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("写 %s: %w", key, err)
-	}
+func (l *Local) Put(ctx context.Context, r io.Reader, size int64, meta PutMeta) (Blob, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return "", fmt.Errorf("读入 %s 的内容: %w", key, err)
+		return Blob{}, fmt.Errorf("读入文件内容: %w", err)
 	}
+	sum := sha256.Sum256(data)
+	checksum := hex.EncodeToString(sum[:])
+	key := BlobKey(checksum)
 	if err := checkSize(key, size, int64(len(data))); err != nil {
-		return "", err
+		return Blob{}, err
+	}
+	path, err := l.resolve(key)
+	if err != nil {
+		return Blob{}, err
+	}
+	blob := Blob{Key: key, ChecksumSHA256: checksum, Size: int64(len(data))}
+	info, statErr := os.Stat(path)
+	switch {
+	case statErr == nil && info.Size() == blob.Size:
+		// 只比大小：重算一遍摘要要把这个文件整个再读一次，正好抵消去重省下的那次写。
+		return blob, nil
+	case statErr != nil && !errors.Is(statErr, fs.ErrNotExist):
+		return Blob{}, fmt.Errorf("取 %s 的信息: %w", key, statErr)
+	}
+	// 大小对不上说明文件坏了（截断、被外部改过）：按内容重写一遍修好。
+	if err := ctx.Err(); err != nil {
+		return Blob{}, fmt.Errorf("写 %s: %w", key, err)
 	}
 	// fsatomic 不建目录，键的目录结构由本后端自己建。
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, localDirPerm); err != nil {
-		return "", fmt.Errorf("建目录 %s: %w", dir, err)
+		return Blob{}, fmt.Errorf("建目录 %s: %w", dir, err)
 	}
-	sum := sha256.Sum256(data)
 	if err := fsatomic.WriteFileAtomic(path, data, localFilePerm); err != nil {
-		return "", fmt.Errorf("原子写 %s: %w", key, err)
+		return Blob{}, fmt.Errorf("原子写 %s: %w", key, err)
 	}
-	return hex.EncodeToString(sum[:]), nil
+	blob.Created = true
+	return blob, nil
 }
 
 func (l *Local) Get(ctx context.Context, key string) (io.ReadCloser, error) {

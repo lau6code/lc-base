@@ -6,6 +6,7 @@ package credentials
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/lau6code/lc-base/apps/api/internal/config"
@@ -133,7 +134,7 @@ func (s *Service) MigrateStorageData(
 		return StorageMigrationResult{}, &SameTargetError{Source: source, Target: dest}
 	}
 
-	dst, err := storage.New(storageOptionsFor(merged, merged.Driver, s.db))
+	dst, err := storage.New(storageOptionsFor(merged, merged.Driver, s.db, s.logger))
 	if err != nil {
 		return StorageMigrationResult{}, fmt.Errorf("%w: 构造目标存储后端: %w", faults.ErrInvalidConnParams, err)
 	}
@@ -150,15 +151,18 @@ func (s *Service) MigrateStorageData(
 	result := StorageMigrationResult{Driver: merged.Driver}
 	live := s.settings.Snapshot().Storage
 	for _, backend := range distinctBackends(files) {
-		src, err := storage.New(storageOptionsFor(live, backend, s.db))
+		src, err := storage.New(storageOptionsFor(live, backend, s.db, s.logger))
 		if err != nil {
 			return result, fmt.Errorf("%w: 构造 %s 源后端: %w", faults.ErrInvalidConnParams, backend, err)
 		}
 		objects := make([]datacopy.ObjectCopy, 0, len(files))
+		// 多个文件行可能指着同一个键：同一个对象只复制一次。
+		copiedKeys := map[string]bool{}
 		for _, f := range files {
-			if f.Backend != backend {
+			if f.Backend != backend || copiedKeys[f.StorageKey] {
 				continue
 			}
+			copiedKeys[f.StorageKey] = true
 			objects = append(objects, datacopy.ObjectCopy{
 				Key:            f.StorageKey,
 				ChecksumSHA256: f.ChecksumSHA256,
@@ -205,7 +209,7 @@ func distinctBackends(files []domain.File) []string {
 	return out
 }
 
-func storageOptionsFor(cfg config.StorageConfig, driver string, db *store.DB) storage.Options {
+func storageOptionsFor(cfg config.StorageConfig, driver string, db *store.DB, logger *slog.Logger) storage.Options {
 	switch driver {
 	case "db":
 		// db 后端把字节存 file_contents 表，句柄就是当前库的句柄。
@@ -213,6 +217,7 @@ func storageOptionsFor(cfg config.StorageConfig, driver string, db *store.DB) st
 	case "s3":
 		return storage.Options{
 			Driver: driver,
+			Logger:   logger,
 			S3: storage.S3Options{
 				Endpoint:  cfg.S3.Endpoint,
 				Region:    cfg.S3.Region,

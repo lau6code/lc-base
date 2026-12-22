@@ -267,7 +267,7 @@ func (a *app) initFiles(logger *log.Logger) *servicefile.FileService {
 		DB: a.db,
 		Storage: func() storage.Storage {
 			s := a.settings.Snapshot()
-			st, err := storageByName(s, a.db, s.Storage.Driver)
+			st, err := storageByName(s, a.db, s.Storage.Driver, logger.Logger)
 			if err != nil {
 				// 返回 nil 让文件服务报"存储后端为空"，调用方看得到失败，不静默丢文件。
 				logger.Logger.Error("构造当前存储后端失败", "driver", s.Storage.Driver, "err", err)
@@ -277,7 +277,7 @@ func (a *app) initFiles(logger *log.Logger) *servicefile.FileService {
 		},
 		ByBackend: func(backend string) (storage.Storage, error) {
 			// 找不到后端必须报错，不能回退到当前后端：两边 key 空间不同，回退会变成 404。
-			return storageByName(a.settings.Snapshot(), a.db, backend)
+			return storageByName(a.settings.Snapshot(), a.db, backend, logger.Logger)
 		},
 		Logger: logger.Logger,
 	})
@@ -318,7 +318,7 @@ func (a *app) initMigrator(logger *log.Logger) *storage.Migrator {
 	migrator := storage.NewMigrator(storage.MigratorDeps{
 		DB: a.db,
 		Current: func(backend string) (storage.Storage, error) {
-			return storageByName(a.settings.Snapshot(), a.db, backend)
+			return storageByName(a.settings.Snapshot(), a.db, backend, logger.Logger)
 		},
 		Target: func(opts storage.Options) (storage.Storage, error) {
 			// 记住目标参数供阶段 2 写进设置表，否则配置里缺该后端的参数。
@@ -558,7 +558,7 @@ func redisConnMaxIdleTime(seconds int) time.Duration {
 
 // storageOptionsFor 按配置构造指定驱动名的存储后端选项；
 // 驱动名可能是当前驱动之外的（迁移期间旧后端文件还在），必须能按名取任意后端。
-func storageOptionsFor(cfg *config.Config, db *store.DB, driver string) storage.Options {
+func storageOptionsFor(cfg *config.Config, db *store.DB, driver string, logger *slog.Logger) storage.Options {
 	switch driver {
 	case "db":
 		// db 后端把字节存 file_contents 表，句柄即入口层的 store.DB。
@@ -569,6 +569,7 @@ func storageOptionsFor(cfg *config.Config, db *store.DB, driver string) storage.
 	case "s3":
 		return storage.Options{
 			Driver: driver,
+			Logger:   logger,
 			S3: storage.S3Options{
 				Endpoint:  cfg.Storage.S3.Endpoint,
 				Region:    cfg.Storage.S3.Region,
@@ -589,8 +590,8 @@ func storageOptionsFor(cfg *config.Config, db *store.DB, driver string) storage.
 }
 
 // storageByName 找不到对应后端时必须报错，不能回退到当前后端（两边 key 空间不同）。
-func storageByName(cfg *config.Config, db *store.DB, driver string) (storage.Storage, error) {
-	opts := storageOptionsFor(cfg, db, driver)
+func storageByName(cfg *config.Config, db *store.DB, driver string, logger *slog.Logger) (storage.Storage, error) {
+	opts := storageOptionsFor(cfg, db, driver, logger)
 	st, err := storage.New(opts)
 	if err != nil {
 		return nil, fmt.Errorf("构造 %s 存储后端: %w", driver, err)

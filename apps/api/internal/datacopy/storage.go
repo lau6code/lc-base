@@ -60,9 +60,12 @@ func copyObject(ctx context.Context, src, dst storage.Storage, obj ObjectCopy) (
 			obj.Key, checksum, obj.ChecksumSHA256)
 	}
 
-	if _, err := dst.Put(ctx, obj.Key, bytes.NewReader(data), int64(len(data)),
-		storage.PutMeta{SkipMetadata: true}); err != nil {
+	blob, err := dst.Put(ctx, bytes.NewReader(data), int64(len(data)), storage.PutMeta{})
+	if err != nil {
 		return 0, fmt.Errorf("写目标对象 %q: %w", obj.Key, err)
+	}
+	if blob.Key != obj.Key {
+		return 0, fmt.Errorf("目标对象写成了键 %q, 期望 %q", blob.Key, obj.Key)
 	}
 
 	back, err := readBackObject(ctx, dst, obj.Key)

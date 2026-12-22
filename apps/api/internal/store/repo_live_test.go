@@ -301,18 +301,30 @@ func liveRepoRun(t *testing.T, driver string, target Target) {
 		if f.ID <= 0 {
 			t.Fatalf("文件的自增主键 = %d, 期望正数", f.ID)
 		}
+		// 键是内容寻址的：同一个键可以有多行文件，它们共享同一份字节。
 		dup := &domain.File{
 			StorageKey: "live-key-1", Backend: "db", Filename: "dup.txt",
-			ContentType: "text/plain", ChecksumSHA256: "sum-2",
+			ContentType: "text/plain", ChecksumSHA256: "sum-1",
 		}
-		if err := db.CreateFile(ctx, dup, nil); !IsDuplicate(err) {
-			t.Fatalf("storage_key 重复应当返回可识别的重复错误，实际 %v", err)
+		if err := db.CreateFile(ctx, dup, nil); err != nil {
+			t.Fatalf("同键文件建失败: %v", err)
 		}
 
-		if err := db.PutFileContent(ctx, f.ID, []byte("hello"), "sum-2", nil); err != nil {
+		created, err := db.PutFileContent(ctx, "sum-1", []byte("hello"), nil)
+		if err != nil {
 			t.Fatalf("写内容失败: %v", err)
 		}
-		data, err := db.GetFileContent(ctx, f.ID)
+		if !created {
+			t.Fatalf("第一次写内容应当是新写入")
+		}
+		created, err = db.PutFileContent(ctx, "sum-1", []byte("hello"), nil)
+		if err != nil {
+			t.Fatalf("重复写内容失败: %v", err)
+		}
+		if created {
+			t.Fatalf("同一份内容重复写不应当再存一份")
+		}
+		data, err := db.GetFileContent(ctx, "sum-1")
 		if err != nil {
 			t.Fatalf("读内容失败: %v", err)
 		}
@@ -323,8 +335,8 @@ func liveRepoRun(t *testing.T, driver string, target Target) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.SizeBytes != 5 || got.ChecksumSHA256 != "sum-2" {
-			t.Fatalf("元数据没跟着内容更新: %+v", got)
+		if got.SizeBytes != 5 || got.ChecksumSHA256 != "sum-1" {
+			t.Fatalf("元数据与登记不符: %+v", got)
 		}
 		if got.CreatedByName != "live-file" {
 			t.Fatalf("创建人用户名 = %q, 期望 live-file", got.CreatedByName)

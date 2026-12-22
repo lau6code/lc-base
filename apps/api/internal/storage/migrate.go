@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/lau6code/lc-base/apps/api/internal/domain"
 	"github.com/lau6code/lc-base/apps/api/internal/store"
@@ -50,7 +49,7 @@ type PurgeResult struct {
 	// 删除时对象已不存在（并发删除竞态）而跳过的数量。
 	Skipped int
 	Bytes   int64
-	// db 后端用 db:<file_id> 标识。
+	// db 后端用 db:<内容摘要> 标识。
 	Keys []string
 }
 
@@ -118,6 +117,8 @@ func (m *Migrator) Migrate(ctx context.Context, target string, targetOpts Option
 
 	result := &MigrationResult{TargetDriver: target}
 	updates := map[int64]string{}
+	// 同一份内容在目标后端只写一次：键由内容摘要决定。
+	copied := map[string]bool{}
 
 	// 已暂存过的文件跳过（断点续跑）。
 	staged, err := m.deps.DB.ListStagedFiles(ctx, run.ID)
@@ -133,7 +134,7 @@ func (m *Migrator) Migrate(ctx context.Context, target string, targetOpts Option
 		if done[f.ID] {
 			continue
 		}
-		if err := m.copyFile(ctx, dst, f, run.ID, updates, result, actorID); err != nil {
+		if err := m.copyFile(ctx, dst, f, run.ID, updates, copied, result, actorID); err != nil {
 			result.Failed++
 			return result, m.failRun(ctx, run.ID, result.Failed, err, actorID)
 		}
@@ -153,7 +154,7 @@ func (m *Migrator) Migrate(ctx context.Context, target string, targetOpts Option
 	return result, nil
 }
 
-// 孤儿口径：local/s3 是键在 files 表无对应行；db 是 files 行已不在 db 后端的 file_contents。
+// 孤儿口径：local/s3 是键在这个后端的文件行里没有对应；db 是没有 db 后端文件行引用的 file_contents。
 // 列举/取后端/取对象信息失败与其他删除错误一律中止；仅"对象已不存在"跳过并计入 Skipped。
 func (m *Migrator) PurgeOrphans(ctx context.Context) (*PurgeResult, error) {
 	if len(m.deps.PurgeDrivers) == 0 {
@@ -178,18 +179,18 @@ func (m *Migrator) PurgeOrphans(ctx context.Context) (*PurgeResult, error) {
 				return nil, err
 			}
 			for _, o := range orphans {
-				if err := m.deps.DB.DeleteFileContent(ctx, o.FileID); err != nil {
+				if err := m.deps.DB.DeleteFileContent(ctx, o.Checksum); err != nil {
 					if isNotFound(err) {
 						res.Skipped++
-						m.log.Warn("清理孤儿内容时内容已不存在", "file_id", o.FileID, "err", err)
+						m.log.Warn("清理孤儿内容时内容已不存在", "checksum", o.Checksum, "err", err)
 						continue
 					}
-					return nil, fmt.Errorf("删孤儿内容 %d: %w", o.FileID, err)
+					return nil, fmt.Errorf("删孤儿内容 %s: %w", o.Checksum, err)
 				}
 				res.Scanned++
 				res.Deleted++
 				res.Bytes += o.Size
-				res.Keys = append(res.Keys, fmt.Sprintf("db:%d", o.FileID))
+				res.Keys = append(res.Keys, "db:"+o.Checksum)
 			}
 			continue
 		}
@@ -199,7 +200,7 @@ func (m *Migrator) PurgeOrphans(ctx context.Context) (*PurgeResult, error) {
 		}
 		err = st.List(ctx, "", func(key string) error {
 			res.Scanned++
-			if referenced[key] {
+			if referenced[driver][key] {
 				return nil
 			}
 			// 字节数从 Stat 拿（local 的 Stat 会读完整个对象算摘要），清理是低频操作。
@@ -228,7 +229,7 @@ func (m *Migrator) PurgeOrphans(ctx context.Context) (*PurgeResult, error) {
 }
 
 func (m *Migrator) copyFile(ctx context.Context, dst Storage, f domain.File, runID int64,
-	updates map[int64]string, result *MigrationResult, actorID *int64) error {
+	updates map[int64]string, copied map[string]bool, result *MigrationResult, actorID *int64) error {
 	src, err := m.deps.Current(f.Backend)
 	if err != nil {
 		return fmt.Errorf("取 %s 后端: %w", f.Backend, err)
@@ -256,31 +257,27 @@ func (m *Migrator) copyFile(ctx context.Context, dst Storage, f domain.File, run
 			f.ID, checksum, f.ChecksumSHA256)
 	}
 
-	newKey := GenerateKey(time.Now())
-	// 阶段 1 不许动 files 表，必须关掉 db 后端 Put 默认更新的派生字段。
-	if _, err := dst.Put(ctx, newKey, bytes.NewReader(data), int64(len(data)),
-		PutMeta{FileID: f.ID, SkipMetadata: true, ActorID: actorID}); err != nil {
-		return fmt.Errorf("写文件 %d 到目标后端: %w", f.ID, err)
-	}
-
-	// 读回目标后端重算摘要，写进去不等于写对了。
-	rc2, err := readBack(ctx, dst, f.ID, newKey)
-	if err != nil {
-		return fmt.Errorf("读回文件 %d 的目标内容: %w", f.ID, err)
-	}
-	back, readErr := io.ReadAll(rc2)
-	closeErr = rc2.Close()
-	if readErr != nil {
-		return fmt.Errorf("读回文件 %d 的目标内容: %w", f.ID, readErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("关文件 %d 的目标内容: %w", f.ID, closeErr)
-	}
-	backSum := sha256.Sum256(back)
-	backChecksum := hex.EncodeToString(backSum[:])
-	if backChecksum != checksum {
-		return fmt.Errorf("文件 %d 读回目标后端的摘要 %s 与源摘要 %s 不一致（目标写入有问题）",
-			f.ID, backChecksum, checksum)
+	newKey := BlobKey(checksum)
+	if !copied[checksum] {
+		blob, err := dst.Put(ctx, bytes.NewReader(data), int64(len(data)), PutMeta{ActorID: actorID})
+		if err != nil {
+			return fmt.Errorf("写文件 %d 到目标后端: %w", f.ID, err)
+		}
+		if blob.Key != newKey {
+			return fmt.Errorf("文件 %d 写进目标后端的键是 %q, 期望 %q", f.ID, blob.Key, newKey)
+		}
+		// 读回目标后端重算摘要，写进去不等于写对了。
+		back, err := readBack(ctx, dst, newKey)
+		if err != nil {
+			return fmt.Errorf("读回文件 %d 的目标内容: %w", f.ID, err)
+		}
+		backSum := sha256.Sum256(back)
+		backChecksum := hex.EncodeToString(backSum[:])
+		if backChecksum != checksum {
+			return fmt.Errorf("文件 %d 读回目标后端的摘要 %s 与源摘要 %s 不一致（目标写入有问题）",
+				f.ID, backChecksum, checksum)
+		}
+		copied[checksum] = true
 	}
 
 	if err := m.deps.DB.PutMigrationStaging(ctx, &domain.MigrationStaging{
@@ -299,13 +296,20 @@ func (m *Migrator) copyFile(ctx context.Context, dst Storage, f domain.File, run
 	return nil
 }
 
-// 目标实现 fileIDReader 就按 file_id 读，否则按新键读；
-// db 后端阶段 2 尚未切键，新键不在 files 表里，按键读必然查不到，这是正常分支。
-func readBack(ctx context.Context, dst Storage, fileID int64, key string) (io.ReadCloser, error) {
-	if r, ok := dst.(fileIDReader); ok {
-		return r.GetByFileID(ctx, fileID)
+func readBack(ctx context.Context, dst Storage, key string) ([]byte, error) {
+	rc, err := dst.Get(ctx, key)
+	if err != nil {
+		return nil, err
 	}
-	return dst.Get(ctx, key)
+	data, readErr := io.ReadAll(rc)
+	closeErr := rc.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return data, nil
 }
 
 // 判断对象是否已不存在：local 是 fs.ErrNotExist，db 是 store.ErrNotFound；s3 删除幂等，不会出现。
@@ -349,14 +353,18 @@ func (m *Migrator) listAllFiles(ctx context.Context) ([]domain.File, error) {
 }
 
 // 键只存在于文件系统里，没有 SQL 能反查，只能全读 files 表。
-func (m *Migrator) referencedKeys(ctx context.Context) (map[string]bool, error) {
+// 各后端的键空间是分开的：local 与 s3 的同名键不是同一个对象，必须按后端分别算引用。
+func (m *Migrator) referencedKeys(ctx context.Context) (map[string]map[string]bool, error) {
 	files, err := m.listAllFiles(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]bool, len(files))
+	out := map[string]map[string]bool{}
 	for _, f := range files {
-		out[f.StorageKey] = true
+		if out[f.Backend] == nil {
+			out[f.Backend] = map[string]bool{}
+		}
+		out[f.Backend][f.StorageKey] = true
 	}
 	return out, nil
 }

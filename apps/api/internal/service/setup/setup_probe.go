@@ -15,7 +15,6 @@ import (
 
 	"github.com/lau6code/lc-base/apps/api/internal/cache"
 	"github.com/lau6code/lc-base/apps/api/internal/config"
-	"github.com/lau6code/lc-base/apps/api/internal/domain"
 	"github.com/lau6code/lc-base/apps/api/internal/ldap"
 	"github.com/lau6code/lc-base/apps/api/internal/mail"
 	"github.com/lau6code/lc-base/apps/api/internal/service/faults"
@@ -149,15 +148,14 @@ func (s *SetupService) probeStorageLocal(ctx context.Context, in servicesegment.
 			err = errors.Join(err, fmt.Errorf("关闭测试连接: %w", cerr))
 		}
 	}()
-	key := storage.GenerateKey(time.Now())
-	content := []byte("lc-base 初始化向导存储连通性测试")
-	if err := putGetDelete(ctx, st, key, content, storage.PutMeta{}); err != nil {
+	content := storage.ProbeContent("lc-base 初始化向导存储连通性测试")
+	if err := putGetDelete(ctx, st, content); err != nil {
 		return nil, err
 	}
 	return &StorageTestResult{OK: true, Detail: "本地文件系统可用", Warnings: []string{}}, nil
 }
 
-// 先建 files 行拿 file_id（file_contents 外键引用它），最后两行都删；走存储层验证后端可用性。
+// 库里有没有这份内容与文件行无关：探测不建文件行。
 func (s *SetupService) probeStorageDB(ctx context.Context, in servicesegment.StorageInput) (res *StorageTestResult, err error) {
 	if s.db == nil {
 		return nil, fmt.Errorf("初始化向导未接线数据库句柄")
@@ -172,30 +170,8 @@ func (s *SetupService) probeStorageDB(ctx context.Context, in servicesegment.Sto
 		}
 	}()
 
-	key := storage.GenerateKey(time.Now())
-	content := []byte("lc-base 初始化向导存储连通性测试")
-	sum := sha256.Sum256(content)
-	checksum := hex.EncodeToString(sum[:])
-	file := &domain.File{
-		StorageKey:     key,
-		Backend:        "db",
-		Filename:       "setup-probe",
-		ContentType:    "text/plain",
-		SizeBytes:      int64(len(content)),
-		ChecksumSHA256: checksum,
-	}
-	if err := s.db.CreateFile(ctx, file, nil); err != nil {
-		return nil, fmt.Errorf("建测试文件行: %w", err)
-	}
-	fileID := file.ID
-	defer func() {
-		// 测试行必须删掉：DeleteFile 会连 file_contents 一起清。
-		if derr := s.db.DeleteFile(ctx, fileID); derr != nil {
-			err = errors.Join(err, fmt.Errorf("清理测试文件行 %d: %w", fileID, derr))
-		}
-	}()
-
-	if err := putGetDelete(ctx, st, key, content, storage.PutMeta{FileID: fileID}); err != nil {
+	content := storage.ProbeContent("lc-base 初始化向导存储连通性测试")
+	if err := putGetDelete(ctx, st, content); err != nil {
 		return nil, err
 	}
 	return &StorageTestResult{OK: true, Detail: "数据库 BLOB 后端可用", Warnings: []string{}}, nil
@@ -234,25 +210,24 @@ func (s *SetupService) probeStorageS3(ctx context.Context, in servicesegment.Sto
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.S3.Endpoint)), "http://") {
 		warnings = append(warnings, "endpoint 使用 http://，凭据以明文传输")
 	}
-	key := storage.GenerateKey(time.Now())
-	content := []byte("lc-base 初始化向导存储连通性测试")
-	if err := putGetDelete(ctx, st, key, content, storage.PutMeta{}); err != nil {
+	content := storage.ProbeContent("lc-base 初始化向导存储连通性测试")
+	if err := putGetDelete(ctx, st, content); err != nil {
 		return nil, err
 	}
 	return &StorageTestResult{OK: true, Detail: "对象存储可用", Warnings: warnings}, nil
 }
 
-func putGetDelete(ctx context.Context, st storage.Storage, key string, content []byte, meta storage.PutMeta) error {
-	sum, err := st.Put(ctx, key, bytes.NewReader(content), int64(len(content)), meta)
+func putGetDelete(ctx context.Context, st storage.Storage, content []byte) error {
+	blob, err := st.Put(ctx, bytes.NewReader(content), int64(len(content)), storage.PutMeta{})
 	if err != nil {
 		return fmt.Errorf("写测试对象: %w", err)
 	}
 	want := sha256.Sum256(content)
-	if sum != hex.EncodeToString(want[:]) {
+	if blob.ChecksumSHA256 != hex.EncodeToString(want[:]) {
 		return fmt.Errorf("写测试对象的摘要不对（期望 %s，实际 %s）",
-			hex.EncodeToString(want[:]), sum)
+			hex.EncodeToString(want[:]), blob.ChecksumSHA256)
 	}
-	rc, err := st.Get(ctx, key)
+	rc, err := st.Get(ctx, blob.Key)
 	if err != nil {
 		return fmt.Errorf("读测试对象: %w", err)
 	}
@@ -266,7 +241,7 @@ func putGetDelete(ctx context.Context, st storage.Storage, key string, content [
 	if !bytes.Equal(got, content) {
 		return fmt.Errorf("读回来的测试对象内容不对（期望 %d 字节，实际 %d 字节）", len(content), len(got))
 	}
-	if err := st.Delete(ctx, key); err != nil {
+	if err := st.Delete(ctx, blob.Key); err != nil {
 		return fmt.Errorf("删测试对象: %w", err)
 	}
 	return nil

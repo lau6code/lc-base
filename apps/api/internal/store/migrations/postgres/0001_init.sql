@@ -77,7 +77,9 @@ CREATE TABLE IF NOT EXISTS system_settings (
   updated_by BIGINT REFERENCES users(id) ON DELETE SET NULL
 );
 
--- 文件元数据：只存元数据，字节由 backend 指向的后端持有。
+-- 文件元数据：每次上传一行，只存元数据；字节由 backend 指向的后端持有。
+-- storage_key 是内容寻址的键（<摘要前两位>/<摘要>）：同一份内容永远落在同一个键上，
+-- 因此多行 files 可以共享同一份字节，重复上传不会落第二份。
 CREATE TABLE IF NOT EXISTS files (
   id              BIGSERIAL PRIMARY KEY,
   storage_key     TEXT   NOT NULL,
@@ -89,21 +91,22 @@ CREATE TABLE IF NOT EXISTS files (
   created_by      BIGINT REFERENCES users(id) ON DELETE SET NULL,
   updated_by      BIGINT REFERENCES users(id) ON DELETE SET NULL,
   created_at      BIGINT NOT NULL,
-  updated_at      BIGINT NOT NULL,
-  CONSTRAINT uk_files_storage_key UNIQUE (storage_key)
+  updated_at      BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_created_by ON files(created_by);
+CREATE INDEX IF NOT EXISTS idx_files_storage_key ON files(storage_key);
+CREATE INDEX IF NOT EXISTS idx_files_checksum_sha256 ON files(checksum_sha256);
 
 -- users 与 files 互相引用，头像外键必须等 files 建好后再补；先删后加保证重跑幂等。
 ALTER TABLE users DROP CONSTRAINT IF EXISTS fk_users_avatar_file_id;
 ALTER TABLE users ADD CONSTRAINT fk_users_avatar_file_id
   FOREIGN KEY (avatar_file_id) REFERENCES files(id) ON DELETE SET NULL;
 
--- 文件字节：只有 backend = 'db' 的文件才有这一行。
+-- 文件字节：只有 backend = 'db' 的文件才有这一行，按内容摘要共享：
+-- 同一份内容在库里只存一份，多个 files 行指向它。
 CREATE TABLE IF NOT EXISTS file_contents (
-  file_id         BIGINT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+  checksum_sha256 TEXT   PRIMARY KEY,
   data            BYTEA  NOT NULL,
-  checksum_sha256 TEXT   NOT NULL,
   created_at      BIGINT NOT NULL,
   updated_at      BIGINT NOT NULL,
   created_by      BIGINT REFERENCES users(id) ON DELETE SET NULL,
@@ -253,9 +256,9 @@ COMMENT ON COLUMN system_settings.created_by IS '创建者用户 ID；NULL = 无
 COMMENT ON COLUMN system_settings.updated_at IS '更新时间（unix 秒）';
 COMMENT ON COLUMN system_settings.updated_by IS '最后修改者用户 ID；NULL = 无操作者';
 
-COMMENT ON TABLE files IS '文件元数据：只存元数据，字节由 backend 指向的后端持有';
+COMMENT ON TABLE files IS '文件元数据：每次上传一行，只存元数据；字节由 backend 指向的后端持有';
 COMMENT ON COLUMN files.id IS '文件 ID';
-COMMENT ON COLUMN files.storage_key IS '对象在后端里的键（路径 / object key），唯一';
+COMMENT ON COLUMN files.storage_key IS '对象在后端里的键（内容寻址），可被多行共享';
 COMMENT ON COLUMN files.backend IS '实际持有字节的后端：local | db | s3';
 COMMENT ON COLUMN files.filename IS '原始文件名';
 COMMENT ON COLUMN files.content_type IS 'MIME 类型';
@@ -266,10 +269,9 @@ COMMENT ON COLUMN files.updated_by IS '最后修改者用户 ID；NULL = 无操�
 COMMENT ON COLUMN files.created_at IS '创建时间（unix 秒）';
 COMMENT ON COLUMN files.updated_at IS '更新时间（unix 秒）';
 
-COMMENT ON TABLE file_contents IS '文件字节：只有 backend = db 的文件才有这一行';
-COMMENT ON COLUMN file_contents.file_id IS '文件 ID';
+COMMENT ON TABLE file_contents IS '文件字节：只有 backend = db 的文件才有这一行，按内容摘要共享';
+COMMENT ON COLUMN file_contents.checksum_sha256 IS '内容摘要：同一份字节只存一份';
 COMMENT ON COLUMN file_contents.data IS '文件内容';
-COMMENT ON COLUMN file_contents.checksum_sha256 IS '内容摘要，冗余存一份便于校验';
 COMMENT ON COLUMN file_contents.created_at IS '创建时间（unix 秒）';
 COMMENT ON COLUMN file_contents.updated_at IS '更新时间（unix 秒）';
 COMMENT ON COLUMN file_contents.created_by IS '创建者用户 ID；NULL = 无操作者';

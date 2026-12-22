@@ -15,7 +15,7 @@
   - 引用 `users(id)` 且 **ON DELETE SET NULL**（删用户只置 NULL、**行保留**）：
     全部操作者列 `created_by` / `updated_by`（11 张表 × 2 = 22 列）。
   - 引用 `roles(id)` 且 **ON DELETE CASCADE**：`user_roles.role_id`。
-  - 引用 `files(id)` 且 **ON DELETE CASCADE**：`file_contents.file_id` / `file_migration_staging.file_id`。
+  - 引用 `files(id)` 且 **ON DELETE CASCADE**：`file_migration_staging.file_id`。
   - 引用 `files(id)` 且 **ON DELETE SET NULL**：`users.avatar_file_id`
     （mysql 上这一列没有外键，靠 `store.DeleteFile` 里的显式 `UPDATE`，见 §2.1）。
   - 引用 `storage_migration_runs(id)` 且 **ON DELETE CASCADE**：`file_migration_staging.run_id`。
@@ -31,8 +31,10 @@
   显式清单按它逐张核对覆盖，保证三方言行为一致、不因外键配置差异而分叉
   （`TestActorsAreNulledWithoutForeignKeys` 守这条）。
   同样地，`files(id)` 这一支由 `store.DeleteFile` 的显式清单覆盖
-  （`file_contents` / `file_migration_staging` 按 `file_id` 删、`users.avatar_file_id` 置 NULL；
+  （`file_migration_staging` 按 `file_id` 删、`users.avatar_file_id` 置 NULL；
   mysql 上 `users.avatar_file_id` 根本没有外键，那条 `UPDATE` 是唯一保证）。
+  ⚠️ `file_contents` 不在这份清单里：它按内容摘要存，一份字节可能被多个文件行共享，
+  删不删由删文件行那个事务里的引用数决定。
   `storage_migration_runs(id)` 这一支由 `store.ClearMigrationStaging` 按 `run_id` 清暂存。
   `roles(id)` 这一支没有显式清单——基座不提供角色删除接口（见 [07-api.md](./07-api.md) §5）。
 - **所有业务表**都有 `created_at` / `updated_at`（`INTEGER` / `BIGINT` NOT NULL，unix 秒）。
@@ -134,7 +136,7 @@ MySQL 上这一列**没有外键**（`0001_init.sql` 里有说明），
 | 列 | 类型 | 说明 |
 |---|---|---|
 | `id` | PK | |
-| `storage_key` | TEXT NOT NULL | 对象在后端里的键（路径 / object key）。**唯一** |
+| `storage_key` | TEXT NOT NULL | 对象在后端里的键，**内容寻址**：`<摘要前两位>/<摘要>`。可被多行共享 |
 | `backend` | TEXT NOT NULL | 实际持有字节的后端：`local` \| `db` \| `s3` |
 | `filename` | TEXT NOT NULL | 原始文件名 |
 | `content_type` | TEXT NOT NULL DEFAULT 'application/octet-stream' | |
@@ -143,7 +145,11 @@ MySQL 上这一列**没有外键**（`0001_init.sql` 里有说明），
 | `created_at` / `updated_at` | INTEGER NOT NULL | |
 | `created_by` / `updated_by` | INTEGER NULL → `users(id)` ON DELETE SET NULL | 操作者 user_id；上传者记在 `created_by`；用户被删后置 NULL，文件保留 |
 
-唯一约束 `uk_files_storage_key (storage_key)`，索引 `idx_files_created_by (created_by)`。
+索引 `idx_files_created_by (created_by)`、`idx_files_storage_key (storage_key)`。
+
+⚠️ **`storage_key` 不是唯一的**：键由内容摘要决定，同一份内容永远落在同一个键上，
+所以多行 `files` 可以共享同一份字节（见 [05-storage.md](./05-storage.md) 的「重复内容只存一份」）。
+每次上传照常建自己的 `files` 行——文件名、属主各自独立，删一行不影响别人。
 
 ⚠️ `backend` 列与 `storage.driver` 设置项**不是一回事**：
 
@@ -156,13 +162,16 @@ MySQL 上这一列**没有外键**（`0001_init.sql` 里有说明），
 
 | 列 | 类型 | 说明 |
 |---|---|---|
-| `file_id` | PK → `files(id)` ON DELETE CASCADE | |
+| `checksum_sha256` | PK | 内容摘要：同一份字节在库里只存一份 |
 | `data` | BLOB NOT NULL | 文件内容 |
-| `checksum_sha256` | TEXT NOT NULL | 冗余存一份，校验时不依赖 `files` 行 |
 | `created_at` / `updated_at` | INTEGER NOT NULL | |
 | `created_by` / `updated_by` | INTEGER NULL → `users(id)` ON DELETE SET NULL | 操作者 user_id；NULL = 无操作者 |
 
 **只有 `backend='db'` 的文件才有这一行**。`local` / `s3` 后端的字节不在库里。
+
+⚠️ **主键是内容摘要，不是 `files.id`**：这一行不再挂在某个文件行上，多个 `files` 行共享它。
+因此它**没有**指向 `files(id)` 的外键，删文件行不会连带删字节——
+删文件行的事务里数还有没有别的文件行引用这个摘要，引用归零才把这一行删掉。
 
 ### 2.8 `storage_migration_runs` —— 存储迁移运行记录
 

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/minio/minio-go/v7"
@@ -24,6 +26,8 @@ type S3Options struct {
 	SecretKey string
 	PathStyle bool
 	Secure    bool
+	// Logger 记后端内部的降级（如判重查询失败仍按新对象写入）；nil 时用 slog.Default()。
+	Logger *slog.Logger
 }
 
 type S3 struct {
@@ -31,6 +35,7 @@ type S3 struct {
 	bucket string
 	// 从错误信息里清洗掉的片段：凭据、桶名、端点主机。
 	secrets []string
+	log     *slog.Logger
 }
 
 // 抽成接口只为测试注入假实现。
@@ -66,7 +71,15 @@ func NewS3(o S3Options) (*S3, error) {
 		store:   &minioStore{client: client},
 		bucket:  o.Bucket,
 		secrets: []string{o.AccessKey, o.SecretKey, o.Bucket, host},
+		log:     o.Logger,
 	}, nil
+}
+
+func (s *S3) logger() *slog.Logger {
+	if s.log == nil {
+		return slog.Default()
+	}
+	return s.log
 }
 
 func (s *S3) Driver() string { return "s3" }
@@ -118,25 +131,60 @@ func s3ErrorCodeIn(err error, codes map[string]bool) bool {
 	return codes[resp.Code]
 }
 
-// 本地算摘要：S3 的 ETag 不是 sha256。
-func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64, meta PutMeta) (string, error) {
+// 先把内容落到临时文件算出摘要：摘要决定对象键，键定下来才能判断这份内容是不是已经在桶里。
+// 直接流式上传的话键只能事后才知道。
+func (s *S3) Put(ctx context.Context, r io.Reader, size int64, meta PutMeta) (Blob, error) {
+	tmp, err := os.CreateTemp("", "lc-s3-upload-*")
+	if err != nil {
+		return Blob{}, fmt.Errorf("建临时文件: %w", err)
+	}
+	defer func() {
+		tmp.Close()
+		os.Remove(tmp.Name())
+	}()
+
 	counter := &hashCounter{h: sha256.New()}
-	if err := s.store.put(ctx, s.bucket, key, io.TeeReader(r, counter), size); err != nil {
-		return "", fmt.Errorf("写对象 %q: %w", key, s.scrubError(err))
+	written, err := io.Copy(io.MultiWriter(tmp, counter), r)
+	if err != nil {
+		return Blob{}, fmt.Errorf("读入文件内容: %w", err)
+	}
+	if size >= 0 && written != size {
+		return Blob{}, fmt.Errorf("文件内容长度 = %d, 与声明的 %d 不符", written, size)
+	}
+	checksum := hex.EncodeToString(counter.h.Sum(nil))
+	key := BlobKey(checksum)
+
+	// 桶里已有这个键就是同一份字节，不重复上传。
+	// 查失败（权限不足、桶没建好、网络抖动）不等于对象不存在：照样写——键由内容摘要决定，
+	// 写同一个键就是同一份字节；而因为查不到就拒绝写，会让只给了写权限的凭据传不了文件。
+	if _, statErr := s.store.stat(ctx, s.bucket, key); statErr == nil {
+		return Blob{Key: key, ChecksumSHA256: checksum, Size: written}, nil
+	} else if !isS3NotFound(statErr) {
+		s.logger().Warn("查对象失败，仍按新对象写入", "key", key, "err", s.scrubError(statErr))
+	}
+
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return Blob{}, fmt.Errorf("回到临时文件开头: %w", err)
+	}
+	sent := &countingReader{r: tmp}
+	if err := s.store.put(ctx, s.bucket, key, sent, written); err != nil {
+		return Blob{}, fmt.Errorf("写对象 %q: %w", key, s.scrubError(err))
 	}
 	// SDK 会静默截掉超出声明长度的内容，须自己核对。
-	if size >= 0 && counter.n != size {
-		return "", fmt.Errorf("对象 %q 实际写入 %d 字节, 与声明的 %d 不符", key, counter.n, size)
+	if sent.n != written {
+		return Blob{}, fmt.Errorf("对象 %q 实际写入 %d 字节, 与预期 %d 不符", key, sent.n, written)
 	}
-	var probe [1]byte
-	n, err := r.Read(probe[:])
-	if n > 0 {
-		return "", fmt.Errorf("对象 %q 的内容比声明的 %d 字节长", key, size)
+	return Blob{Key: key, ChecksumSHA256: checksum, Size: written, Created: true}, nil
+}
+
+// 桶里没有这个键：S3 用协议错误码表示不存在，不看错误文本。
+func isS3NotFound(err error) bool {
+	var resp minio.ErrorResponse
+	if !errors.As(err, &resp) {
+		return false
 	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("读对象 %q 的内容: %w", key, err)
-	}
-	return hex.EncodeToString(counter.h.Sum(nil)), nil
+	return resp.StatusCode == 404 ||
+		resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject" || resp.Code == "NotFound"
 }
 
 func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -254,6 +302,18 @@ type hashCounter struct {
 
 func (c *hashCounter) Write(p []byte) (int, error) {
 	n, err := c.h.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// countingReader 数实际被读走的字节，用来核对 SDK 有没有把内容截短。
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
 	c.n += int64(n)
 	return n, err
 }

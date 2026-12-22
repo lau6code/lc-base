@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/lau6code/lc-base/apps/api/internal/domain"
 )
 
 // liveTables 是基座的业务表清单（不含 schema_migrations——那是迁移执行器的账本）。
@@ -229,7 +232,7 @@ func liveMigrate(t *testing.T, driver string, target Target) {
 
 	liveTxRebind(t, db)
 	liveInsertAndGetID(t, db, driver)
-	liveCheckStorageKeyConstraint(t, db, driver)
+	liveCheckStorageKeyShared(t, db, driver)
 	liveRebindLiterals(t, db, driver)
 	liveSplitStatements(t, db, driver)
 
@@ -441,31 +444,22 @@ func liveInsertAndGetID(t *testing.T, db *DB, driver string) {
 	t.Logf("%s 上插入 %q 得到 id=%d", driver, username, id)
 }
 
-// liveCheckStorageKeyConstraint 核对 files.storage_key 的具名唯一约束 uk_files_storage_key；sqlite 不保留约束名，由单元测试核对约束存在。
-func liveCheckStorageKeyConstraint(t *testing.T, db *DB, driver string) {
+// liveCheckStorageKeyShared 核对 files.storage_key 可以被多行共享：键是内容寻址的。
+func liveCheckStorageKeyShared(t *testing.T, db *DB, driver string) {
 	t.Helper()
 	ctx := context.Background()
-	switch driver {
-	case "postgres":
-		var name string
-		if err := db.QueryRow(ctx, `SELECT conname FROM pg_constraint
-			WHERE conrelid = 'files'::regclass AND contype = 'u'`).Scan(&name); err != nil {
-			t.Fatalf("查 pg_constraint 失败: %v", err)
+	checksum := strings.Repeat("a", 64)
+	key := "aa/" + checksum
+	for i := 0; i < 2; i++ {
+		f := &domain.File{
+			StorageKey: key, Backend: "db", Filename: fmt.Sprintf("shared-%d.txt", i),
+			ContentType: "text/plain", SizeBytes: 1, ChecksumSHA256: checksum,
 		}
-		if name != "uk_files_storage_key" {
-			t.Errorf("files 的唯一约束名 = %q, 期望 uk_files_storage_key", name)
-		}
-	case "mysql":
-		var name string
-		if err := db.QueryRow(ctx, `SELECT constraint_name FROM information_schema.table_constraints
-			WHERE table_schema = DATABASE() AND table_name = 'files' AND constraint_type = 'UNIQUE'`).
-			Scan(&name); err != nil {
-			t.Fatalf("查 information_schema 失败: %v", err)
-		}
-		if name != "uk_files_storage_key" {
-			t.Errorf("files 的唯一约束名 = %q, 期望 uk_files_storage_key", name)
+		if err := db.CreateFile(ctx, f, nil); err != nil {
+			t.Fatalf("第 %d 行同键文件建失败: %v", i, err)
 		}
 	}
+	t.Logf("%s 上同一个 storage_key 存了两行文件", driver)
 }
 
 // liveMySQLMustVarchar 是 mysql 下须为 varchar(191) 的列：TEXT 不能进唯一键/主键也不能带 DEFAULT，191 字符在 InnoDB 索引前缀上限内。
@@ -482,6 +476,8 @@ var liveMySQLMustVarchar = []struct {
 	{table: "user_tokens", column: "token_hash"},
 	{table: "system_settings", column: "key"},
 	{table: "files", column: "storage_key"},
+	{table: "file_contents", column: "checksum_sha256"},
+	{table: "files", column: "checksum_sha256"},
 	{table: "files", column: "content_type", wantDefault: strPtr("application/octet-stream")},
 	{table: "storage_migration_runs", column: "error", wantDefault: strPtr("")},
 }

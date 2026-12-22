@@ -77,10 +77,12 @@ CREATE TABLE IF NOT EXISTS system_settings (
   updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL    -- 最后修改者用户 ID；NULL = 无操作者
 );
 
--- 文件元数据：只存元数据，字节由 backend 指向的后端持有。
+-- 文件元数据：每次上传一行，只存元数据；字节由 backend 指向的后端持有。
+-- storage_key 是内容寻址的键（<摘要前两位>/<摘要>）：同一份内容永远落在同一个键上，
+-- 因此多行 files 可以共享同一份字节，重复上传不会落第二份。
 CREATE TABLE IF NOT EXISTS files (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,           -- 文件 ID
-  storage_key     TEXT    NOT NULL,                             -- 对象在后端里的键（路径 / object key），唯一
+  storage_key     TEXT    NOT NULL,                             -- 对象在后端里的键（内容寻址），可被多行共享
   backend         TEXT    NOT NULL CHECK(backend IN ('local','db','s3')), -- 实际持有字节的后端：local | db | s3
   filename        TEXT    NOT NULL,                             -- 原始文件名
   content_type    TEXT    NOT NULL DEFAULT 'application/octet-stream', -- MIME 类型
@@ -89,16 +91,17 @@ CREATE TABLE IF NOT EXISTS files (
   created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL, -- 上传者用户 ID；用户被删后置 NULL，文件保留
   updated_by      INTEGER REFERENCES users(id) ON DELETE SET NULL, -- 最后修改者用户 ID；NULL = 无操作者
   created_at      INTEGER NOT NULL,                            -- 创建时间（unix 秒）
-  updated_at      INTEGER NOT NULL,                            -- 更新时间（unix 秒）
-  CONSTRAINT uk_files_storage_key UNIQUE (storage_key)
+  updated_at      INTEGER NOT NULL                             -- 更新时间（unix 秒）
 );
 CREATE INDEX IF NOT EXISTS idx_files_created_by ON files(created_by);
+CREATE INDEX IF NOT EXISTS idx_files_storage_key ON files(storage_key);
+CREATE INDEX IF NOT EXISTS idx_files_checksum_sha256 ON files(checksum_sha256);
 
--- 文件字节：只有 backend = 'db' 的文件才有这一行。
+-- 文件字节：只有 backend = 'db' 的文件才有这一行，按内容摘要共享：
+-- 同一份内容在库里只存一份，多个 files 行指向它。
 CREATE TABLE IF NOT EXISTS file_contents (
-  file_id         INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, -- 文件 ID
+  checksum_sha256 TEXT PRIMARY KEY,                            -- 内容摘要：同一份字节只存一份
   data            BLOB    NOT NULL,                            -- 文件内容
-  checksum_sha256 TEXT    NOT NULL,                             -- 内容摘要，冗余存一份便于校验
   created_at      INTEGER NOT NULL,                            -- 创建时间（unix 秒）
   updated_at      INTEGER NOT NULL,                            -- 更新时间（unix 秒）
   created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL, -- 创建者用户 ID；NULL = 无操作者

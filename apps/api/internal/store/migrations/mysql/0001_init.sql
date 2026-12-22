@@ -111,37 +111,41 @@ CREATE TABLE IF NOT EXISTS system_settings (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='设置项：键值对存储，值是 JSON 编码的字符串';
 
 -- 文件元数据：只存元数据，字节由 backend 指向的后端持有。
+-- 文件元数据：每次上传一行，只存元数据；字节由 backend 指向的后端持有。
+-- storage_key 是内容寻址的键（<摘要前两位>/<摘要>）：同一份内容永远落在同一个键上，
+-- 因此多行 files 可以共享同一份字节，重复上传不会落第二份。
 CREATE TABLE IF NOT EXISTS files (
   id              BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT '文件 ID',
-  storage_key     VARCHAR(191) NOT NULL COMMENT '对象在后端里的键（路径 / object key），唯一',
+  storage_key     VARCHAR(191) NOT NULL COMMENT '对象在后端里的键（内容寻址），可被多行共享',
   backend         TEXT         NOT NULL COMMENT '实际持有字节的后端：local | db | s3' CHECK(backend IN ('local','db','s3')),
   filename        TEXT         NOT NULL COMMENT '原始文件名',
   content_type    VARCHAR(191) NOT NULL DEFAULT 'application/octet-stream' COMMENT 'MIME 类型',
   size_bytes      BIGINT       NOT NULL COMMENT '字节数',
-  checksum_sha256 TEXT         NOT NULL COMMENT '内容摘要，迁移后逐字节校验用',
+  checksum_sha256 VARCHAR(191) NOT NULL COMMENT '内容摘要，迁移后逐字节校验用',
   created_by      BIGINT       NULL COMMENT '上传者用户 ID；用户被删后置 NULL，文件保留',
   updated_by      BIGINT       NULL COMMENT '最后修改者用户 ID；NULL = 无操作者',
   created_at      BIGINT       NOT NULL COMMENT '创建时间（unix 秒）',
   updated_at      BIGINT       NOT NULL COMMENT '更新时间（unix 秒）',
   KEY idx_files_created_by (created_by),
-  CONSTRAINT uk_files_storage_key UNIQUE (storage_key),
+  KEY idx_files_storage_key (storage_key),
+  KEY idx_files_checksum_sha256 (checksum_sha256),
   CONSTRAINT fk_files_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT fk_files_updated_by FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='文件元数据：只存元数据，字节由 backend 指向的后端持有';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='文件元数据：每次上传一行，只存元数据；字节由 backend 指向的后端持有';
 
--- 文件字节：只有 backend = db 的文件才有这一行。
+-- 文件字节：只有 backend = db 的文件才有这一行，按内容摘要共享：
+-- 同一份内容在库里只存一份，多个 files 行指向它。
+-- 主键是内容摘要，只能是 VARCHAR：TEXT 不能进主键（Error 1170）。
 CREATE TABLE IF NOT EXISTS file_contents (
-  file_id         BIGINT   NOT NULL PRIMARY KEY COMMENT '文件 ID',
-  data            LONGBLOB NOT NULL COMMENT '文件内容',
-  checksum_sha256 TEXT     NOT NULL COMMENT '内容摘要，冗余存一份便于校验',
-  created_at      BIGINT   NOT NULL COMMENT '创建时间（unix 秒）',
-  updated_at      BIGINT   NOT NULL COMMENT '更新时间（unix 秒）',
-  created_by      BIGINT   NULL COMMENT '创建者用户 ID；NULL = 无操作者',
-  updated_by      BIGINT   NULL COMMENT '最后修改者用户 ID；NULL = 无操作者',
-  CONSTRAINT fk_file_contents_file FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE,
+  checksum_sha256 VARCHAR(191) NOT NULL PRIMARY KEY COMMENT '内容摘要：同一份字节只存一份',
+  data            LONGBLOB    NOT NULL COMMENT '文件内容',
+  created_at      BIGINT      NOT NULL COMMENT '创建时间（unix 秒）',
+  updated_at      BIGINT      NOT NULL COMMENT '更新时间（unix 秒）',
+  created_by      BIGINT      NULL COMMENT '创建者用户 ID；NULL = 无操作者',
+  updated_by      BIGINT      NULL COMMENT '最后修改者用户 ID；NULL = 无操作者',
   CONSTRAINT fk_file_contents_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT fk_file_contents_updated_by FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='文件字节：只有 backend = db 的文件才有这一行';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='文件字节：只有 backend = db 的文件才有这一行，按内容摘要共享';
 
 -- 存储迁移运行记录：一次「把文件搬到另一个后端」的进度。
 CREATE TABLE IF NOT EXISTS storage_migration_runs (

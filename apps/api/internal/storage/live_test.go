@@ -119,14 +119,6 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 
 	t.Run("读写往返", func(t *testing.T) {
 		content := []byte("hello")
-		f := &domain.File{
-			StorageKey: "live-storage-key", Backend: "db", Filename: "live.txt",
-			ContentType: "text/plain", SizeBytes: int64(len(content)),
-			ChecksumSHA256: sha256Hex(content),
-		}
-		if err := db.CreateFile(ctx, f, nil); err != nil {
-			t.Fatalf("建文件失败: %v", err)
-		}
 		s, err := New(Options{Driver: "db", DB: DBOptions{DB: db}})
 		if err != nil {
 			t.Fatal(err)
@@ -137,16 +129,34 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 			}
 		}()
 
-		sum, err := s.Put(ctx, f.StorageKey, bytes.NewReader(content), int64(len(content)),
-			PutMeta{FileID: f.ID})
+		blob, err := s.Put(ctx, bytes.NewReader(content), int64(len(content)), PutMeta{})
 		if err != nil {
 			t.Fatalf("写失败: %v", err)
 		}
-		if sum != sha256Hex(content) {
-			t.Fatalf("摘要 = %q, 期望 %q", sum, sha256Hex(content))
+		if blob.ChecksumSHA256 != sha256Hex(content) {
+			t.Fatalf("摘要 = %q, 期望 %q", blob.ChecksumSHA256, sha256Hex(content))
+		}
+		if blob.Key != BlobKey(blob.ChecksumSHA256) {
+			t.Fatalf("键 = %q, 期望 %q", blob.Key, BlobKey(blob.ChecksumSHA256))
 		}
 
-		rc, err := s.Get(ctx, f.StorageKey)
+		// 同一份内容再写一次不产生第二份字节。
+		again, err := s.Put(ctx, bytes.NewReader(content), int64(len(content)), PutMeta{})
+		if err != nil {
+			t.Fatalf("重复写失败: %v", err)
+		}
+		if again.Created {
+			t.Fatalf("重复写同一份内容不应当再存一份")
+		}
+		var contentRows int
+		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM file_contents`).Scan(&contentRows); err != nil {
+			t.Fatalf("数内容行失败: %v", err)
+		}
+		if contentRows != 1 {
+			t.Fatalf("file_contents 行数 = %d, 期望 1", contentRows)
+		}
+
+		rc, err := s.Get(ctx, blob.Key)
 		if err != nil {
 			t.Fatalf("读失败: %v", err)
 		}
@@ -161,23 +171,7 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 			t.Fatalf("读回 = %q, 期望 %q", got, content)
 		}
 
-		// 迁移阶段 1 靠 file_id 校验写入的字节。
-		rc2, err := s.(*DB).GetByFileID(ctx, f.ID)
-		if err != nil {
-			t.Fatalf("按 file_id 读失败: %v", err)
-		}
-		got2, err := io.ReadAll(rc2)
-		if err != nil {
-			t.Fatalf("按 file_id 读内容失败: %v", err)
-		}
-		if err := rc2.Close(); err != nil {
-			t.Fatalf("关内容失败: %v", err)
-		}
-		if !bytes.Equal(got2, content) {
-			t.Fatalf("按 file_id 读回 = %q, 期望 %q", got2, content)
-		}
-
-		info, err := s.Stat(ctx, f.StorageKey)
+		info, err := s.Stat(ctx, blob.Key)
 		if err != nil {
 			t.Fatalf("取信息失败: %v", err)
 		}
@@ -185,20 +179,16 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 			t.Fatalf("信息 = %+v, 期望大小 %d、摘要 %q", info, len(content), sha256Hex(content))
 		}
 
-		keys := collectKeys(t, s, "live-")
-		if len(keys) != 1 || keys[0] != f.StorageKey {
-			t.Fatalf("列出 = %v, 期望 [%s]", keys, f.StorageKey)
+		keys := collectKeys(t, s, "")
+		if len(keys) != 1 || keys[0] != blob.Key {
+			t.Fatalf("列出 = %v, 期望 [%s]", keys, blob.Key)
 		}
 
-		if err := s.Delete(ctx, f.StorageKey); err != nil {
+		if err := s.Delete(ctx, blob.Key); err != nil {
 			t.Fatalf("删失败: %v", err)
 		}
-		if _, err := db.GetFileContent(ctx, f.ID); !errors.Is(err, store.ErrNotFound) {
+		if _, err := db.GetFileContent(ctx, blob.ChecksumSHA256); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("删掉后应当没有内容, 实际 %v", err)
-		}
-		// 清掉 files 行，避免下一子测试迁移"全部文件"时带上。
-		if err := db.DeleteFile(ctx, f.ID); err != nil {
-			t.Fatalf("删文件行失败: %v", err)
 		}
 		t.Logf("%s 上 db 后端读写往返通过", dialect)
 	})
@@ -211,13 +201,13 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := GenerateKey(time.Now())
-		if _, err := source.Put(ctx, key, bytes.NewReader(content), int64(len(content)), PutMeta{}); err != nil {
+		blob, err := source.Put(ctx, bytes.NewReader(content), int64(len(content)), PutMeta{})
+		if err != nil {
 			t.Fatalf("写源后端失败: %v", err)
 		}
 		f := &domain.File{
-			StorageKey: key, Backend: "local", Filename: "live.txt", ContentType: "text/plain",
-			SizeBytes: int64(len(content)), ChecksumSHA256: sha256Hex(content),
+			StorageKey: blob.Key, Backend: "local", Filename: "live.txt", ContentType: "text/plain",
+			SizeBytes: int64(len(content)), ChecksumSHA256: blob.ChecksumSHA256,
 		}
 		if err := db.CreateFile(ctx, f, nil); err != nil {
 			t.Fatalf("建文件失败: %v", err)
@@ -267,7 +257,7 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 		if result.Migrated != 1 || result.Failed != 0 || !result.Switched {
 			t.Fatalf("迁移结果 = %+v, 期望迁移 1 个、失败 0 个、已切换", result)
 		}
-		data, err := db.GetFileContent(ctx, f.ID)
+		data, err := db.GetFileContent(ctx, blob.ChecksumSHA256)
 		if err != nil {
 			t.Fatalf("读内容失败: %v", err)
 		}
@@ -287,7 +277,8 @@ func liveDBBackendRun(t *testing.T, dialect string, target store.Target) {
 		}
 		var contentActor sql.NullInt64
 		if err := db.QueryRow(ctx,
-			`SELECT created_by FROM file_contents WHERE file_id = ?`, f.ID).Scan(&contentActor); err != nil {
+			`SELECT created_by FROM file_contents WHERE checksum_sha256 = ?`, blob.ChecksumSHA256).
+			Scan(&contentActor); err != nil {
 			t.Fatalf("读 file_contents 的操作者失败: %v", err)
 		}
 		if !contentActor.Valid || contentActor.Int64 != actor.ID {

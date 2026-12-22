@@ -3,17 +3,15 @@ package storage
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"io"
-	"time"
+	"log/slog"
 )
 
 type Storage interface {
 	Driver() string
-	// db 后端需要 PutMeta.FileID 把字节挂到 files 行上。
-	Put(ctx context.Context, key string, r io.Reader, size int64, meta PutMeta) (string, error)
+	// Put 写入内容并返回内容寻址的键；后端里已有同样内容时不重复写，返回的 Blob.Created 为假。
+	Put(ctx context.Context, r io.Reader, size int64, meta PutMeta) (Blob, error)
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	Delete(ctx context.Context, key string) error
 	Stat(ctx context.Context, key string) (ObjectInfo, error)
@@ -22,16 +20,9 @@ type Storage interface {
 	Close() error
 }
 
-// fileIDReader 只有 db 后端实现；迁移按能力分派。
-type fileIDReader interface {
-	GetByFileID(ctx context.Context, fileID int64) (io.ReadCloser, error)
-}
-
 type PutMeta struct {
-	FileID int64
-	// 迁移阶段 1 只写字节，files 表必须完全不动。
-	SkipMetadata bool
-	ActorID      *int64
+	// ActorID 是操作者，写进字节所在行的审计列；nil = 无操作者。
+	ActorID *int64
 }
 
 type ObjectInfo struct {
@@ -44,6 +35,8 @@ type Options struct {
 	Local  LocalOptions
 	DB     DBOptions
 	S3     S3Options
+	// Logger 给后端记内部降级用；nil 时后端用 slog.Default()。
+	Logger *slog.Logger
 }
 
 func New(o Options) (Storage, error) {
@@ -59,17 +52,10 @@ func New(o Options) (Storage, error) {
 		if o.S3.Bucket == "" {
 			return nil, fmt.Errorf("storage.s3.bucket 不能为空")
 		}
+		if o.S3.Logger == nil {
+			o.S3.Logger = o.Logger
+		}
 		return NewS3(o.S3)
 	}
 	return nil, fmt.Errorf("未知的 storage.driver: %q", o.Driver)
-}
-
-// 生成 <yyyy>/<mm>/<dd>/<hex>；文件名不拼进路径，避免路径穿越。
-func GenerateKey(now time.Time) string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		// 可预测的键会让一个文件能覆盖另一个文件的内容。
-		panic(fmt.Sprintf("生成对象键: %v", err))
-	}
-	return fmt.Sprintf("%s/%s/%s/%s", now.Format("2006"), now.Format("01"), now.Format("02"), hex.EncodeToString(b))
 }
