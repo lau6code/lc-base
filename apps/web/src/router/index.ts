@@ -38,10 +38,9 @@ export const router = createRouter({
       meta: { requiresAuth: true, titleKey: 'route.welcome' },
     },
     {
+      // 登录后的默认落点是欢迎页（不区分角色）；路径统一收敛到 /welcome，侧栏才能高亮。
       path: '/',
-      name: 'home',
-      component: () => import('@/views/WelcomeView.vue'),
-      meta: { requiresAuth: true, titleKey: 'route.welcome' },
+      redirect: { name: 'welcome' },
     },
     {
       path: '/system/roles',
@@ -115,15 +114,11 @@ router.beforeEach(async (to) => {
   if (to.meta.requiresAuth && !auth.user) {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
-  // 普通用户不能送去 '/system/users'，否则无限重定向。
-  if (to.path === '/' && auth.isAdmin) {
-    return { name: 'users' }
-  }
   if (to.meta.requiresAdmin && !auth.isAdmin) {
     return { name: 'welcome' }
   }
   if (to.name === 'login' && auth.user) {
-    return { name: 'users' }
+    return { name: 'welcome' }
   }
   return true
 })
