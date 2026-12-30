@@ -99,7 +99,7 @@ lc-base（lc 系列的通用基座）的项目级 Agent 规则。Go 后端 + Vue
 
 ## 验证要求
 
-- 后端改动：`make vet`、必要时 `make fmt`。**后端没有单测框架**——改完只能靠静态检查、校验脚本和手动走查，交付时要说明走查了什么。涉及数据库方言的改动，在配了 `LAU6_LIVE_POSTGRES_*` / `LAU6_LIVE_MYSQL_*` 的机器上跑 `make test-live`（没配就跳过，等于没验）。
+- 后端改动：`make vet`、必要时 `make fmt`。**后端没有单测框架**——改完只能靠静态检查、校验脚本和手动走查，交付时要说明走查了什么。涉及数据库方言的改动，在配了 `LC_LIVE_POSTGRES_*` / `LC_LIVE_MYSQL_*` 的机器上跑 `make test-live`（没配就跳过，等于没验）。
 - 前端改动：`make build-web`（= `pnpm install --frozen-lockfile && pnpm run build`，内含 `vue-tsc` 类型检查）。前端**没有单测框架**，只能靠类型检查 + 手动走查，交付时要说明走查了什么。
 - 改了界面文案（`apps/web/src/locales/*.ts`）还要跑 `make check-i18n`：它校验三种语言包的键结构一致、代码里引用的键都存在、同一条文案的占位符一致。漏键时 vue-i18n 会把**键名本身**当文案显示出来（界面上出现 `settings.groupBasic` 这种鬼东西），而这在生产构建里是静默的。
 - 改了前端加密（`apps/web/src/api/passwordCrypto.ts`）还要跑 `make check-crypto`：它用前端真实实现复现共享协议向量，Go 侧用同一份向量验解密。前后端互操作错了只表现为"解密失败"，没有别的自动化守门。

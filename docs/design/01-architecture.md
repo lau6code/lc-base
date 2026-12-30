@@ -210,7 +210,7 @@ Update(ctx context.Context, key string, fn func(old []byte, ok bool) (next []byt
 
 ```bash
 make build VERSION=v1.0.0 # 前端 → 拷贝进 embed 目录 → 注入构建信息并编译后端
-make test-live             # 实库验证（需配 LAU6_LIVE_* 环境变量）
+make test-live             # 实库验证（需配 LC_LIVE_* 环境变量）
 make vet                   # 静态检查
 make fmt                   # 格式化 Go 代码
 make run                   # 本地跑后端
@@ -237,7 +237,7 @@ make check-settings-keys # 设置项清单三处一致
 ```
 
 方言差异（Postgres / MySQL）只有连真库才验得出来：`make test-live` 在配了
-`LAU6_LIVE_POSTGRES_*` / `LAU6_LIVE_MYSQL_*` 时跑真库验证，没配就跳过。
+`LC_LIVE_POSTGRES_*` / `LC_LIVE_MYSQL_*` 时跑真库验证，没配就跳过。
 
 ## 9. 容器化
 

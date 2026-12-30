@@ -34,13 +34,12 @@ func collectKeys(t *testing.T, s Storage, prefix string) []string {
 	return out
 }
 
-// 连接参数逐项读取而非拼 DSN；前缀不能用 LC_（配置层保留前缀）。
 var liveStorageDialects = []struct {
 	name   string
 	prefix string
 }{
-	{name: "postgres", prefix: "LAU6_LIVE_POSTGRES"},
-	{name: "mysql", prefix: "LAU6_LIVE_MYSQL"},
+	{name: "postgres", prefix: "LC_LIVE_POSTGRES"},
+	{name: "mysql", prefix: "LC_LIVE_MYSQL"},
 }
 
 // 只看 <前缀>_HOST 是否存在：在位但留空不跳过，交给 Validate 报错。

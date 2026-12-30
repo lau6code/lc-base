@@ -56,7 +56,6 @@ func liveDropSQL(driver, tbl string) string {
 var liveOldDSNVars = []string{
 	"LC_LIVE_POSTGRES_DSN", "LC_LIVE_MYSQL_DSN",
 	"LB_LIVE_POSTGRES_DSN", "LB_LIVE_MYSQL_DSN",
-	"LAU6_LIVE_POSTGRES_DSN", "LAU6_LIVE_MYSQL_DSN",
 }
 
 // liveDialects 是实库验证的方言清单：逐项读 <前缀>_HOST 等，不拼 DSN。
@@ -64,14 +63,14 @@ var liveDialects = []struct {
 	name   string
 	prefix string
 }{
-	{name: "postgres", prefix: "LAU6_LIVE_POSTGRES"},
-	{name: "mysql", prefix: "LAU6_LIVE_MYSQL"},
+	{name: "postgres", prefix: "LC_LIVE_POSTGRES"},
+	{name: "mysql", prefix: "LC_LIVE_MYSQL"},
 }
 
 // liveCanonicalPrefix 是规范前缀，与 liveDialects 的 prefix 故意独立：读参数的前缀被改名时，规范前缀在位却跳过 → 响亮失败。
 var liveCanonicalPrefix = map[string]string{
-	"postgres": "LAU6_LIVE_POSTGRES",
-	"mysql":    "LAU6_LIVE_MYSQL",
+	"postgres": "LC_LIVE_POSTGRES",
+	"mysql":    "LC_LIVE_MYSQL",
 }
 
 // liveTargetFromEnv 从环境变量读连接参数：第二个返回值只看 <前缀>_HOST 在不在；在位却留空交给 Validate 报错（填错不是没配）。
@@ -88,8 +87,7 @@ func liveTargetFromEnv(dialect, prefix string) (Target, bool) {
 	}}, true
 }
 
-// TestLiveDialects 是实库验证：给了连接参数就真跑迁移，没配跳过，配了失败不吞错误；
-// 变量必须用 LAU6_LIVE_ 前缀，不能用 LC_（配置层保留前缀）。
+// TestLiveDialects 是实库验证：给了连接参数就真跑迁移，没配跳过，配了失败不吞错误。
 func TestLiveDialects(t *testing.T) {
 	for _, old := range liveOldDSNVars {
 		if _, ok := os.LookupEnv(old); ok {
@@ -131,14 +129,14 @@ func liveSkipGuard(dialect, canonicalPrefix string) error {
 
 // TestLiveSkipGuard 验守卫本身：规范变量在位却跳过必须失败，否则规则被改弱也没人看得出来。
 func TestLiveSkipGuard(t *testing.T) {
-	const canonical = "LAU6_LIVE_POSTGRES"
+	const canonical = "LC_LIVE_POSTGRES"
 	t.Setenv(canonical+"_HOST", "127.0.0.1")
 
 	if err := liveSkipGuard("postgres", canonical); err == nil {
 		t.Error("规范变量在位时，跳过实库验证必须报错（配了等于没配）")
 	}
 	// 没人设规范变量时跳过是正常的（CI 上没有这两个库）。
-	if err := liveSkipGuard("postgres", "LAU6_LIVE_NOT_SET_FOR_TEST"); err != nil {
+	if err := liveSkipGuard("postgres", "LC_LIVE_NOT_SET_FOR_TEST"); err != nil {
 		t.Errorf("没人设规范变量时不该报错: %v", err)
 	}
 }

@@ -11,6 +11,10 @@ import (
 // 未知的 LC_ 变量会让启动失败，避免写错的变量名被静默忽略。
 const envPrefix = "LC_"
 
+// LC_LIVE_ 是实库验证子命名空间，应用不读它；不豁免的话配好 test-live 的同一环境里应用起不来。
+// 该命名空间内写错的变量名不在这里报错，由实库测试的 liveSkipGuard 兜"设了却没被读"。
+const liveTestEnvPrefix = "LC_LIVE_"
+
 const dataDirEnvVar = "LC_DATA_DIR"
 
 type envOverride struct {
@@ -124,6 +128,9 @@ func unknownEnvVars() []string {
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		if !strings.HasPrefix(name, envPrefix) {
+			continue
+		}
+		if strings.HasPrefix(name, liveTestEnvPrefix) {
 			continue
 		}
 		if _, ok := knownEnvVars[name]; ok {

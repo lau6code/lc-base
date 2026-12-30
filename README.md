@@ -9,9 +9,11 @@
 [![Element Plus](https://img.shields.io/badge/Element%20Plus-2.9-409EFF?style=flat-square)](https://element-plus.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](./LICENSE)
 
+[文档](https://base.docs.lau6code.com) · [在线体验](https://base.lau6code.com) · [GitHub](https://github.com/lau6code/lc-base)
+
 </div>
 
-每个业务项目立项时，总要把这些东西再做一遍：初始化向导、数据库和缓存的连接配置、用户与角色、
+lc-base（也写作 lcbase）是 lc 系列的通用基座。每个业务项目立项时，总要把这些东西再做一遍：初始化向导、数据库和缓存的连接配置、用户与角色、
 登录认证、系统设置、文件上传下载。**lc-base 把这些通用能力从业务里抽出来，打成一个可以直接运行的底座**。
 
 它本身不含镜像仓、制品库、AI 平台之类的业务模型。你可以单独把它跑起来当后台基座用，
@@ -417,7 +419,7 @@ LC_LOGGING_LEVEL=info
 
 ```bash
 make build VERSION=v1.0.0 # 前端 → 嵌入 → 编译单一二进制到 bin/lc-base
-make test-live           # 实库验证（需配 LAU6_LIVE_POSTGRES_* / LAU6_LIVE_MYSQL_*）
+make test-live           # 实库验证（需配 LC_LIVE_POSTGRES_* / LC_LIVE_MYSQL_*）
 make vet                 # Go 静态检查
 make fmt                 # 格式化 Go 代码
 make run                 # 本地运行，数据目录 .dev-scratch/data

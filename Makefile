@@ -33,8 +33,8 @@ embed-web: ## 把前端产物拷进 Go 的嵌入目录
 	find $(EMBED_DIST) -mindepth 1 -maxdepth 1 ! -name placeholder ! -name .gitkeep -exec rm -rf {} +
 	cp -R $(WEB_DIST)/. $(EMBED_DIST)/
 
-# 方言差异只有连真库才验得出来；没配 LAU6_LIVE_* 时相关子测试跳过。
-test-live: ## 跑实库验证（需配 LAU6_LIVE_POSTGRES_* / LAU6_LIVE_MYSQL_*）
+# 方言差异只有连真库才验得出来；没配 LC_LIVE_* 时相关子测试跳过。
+test-live: ## 跑实库验证（需配 LC_LIVE_POSTGRES_* / LC_LIVE_MYSQL_*）
 	cd $(API_DIR) && go test ./internal/storage/ ./internal/store/ -run Live -v -count=1
 
 vet: ## 静态检查
