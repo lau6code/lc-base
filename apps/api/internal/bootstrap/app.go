@@ -220,12 +220,6 @@ func (a *app) initAuthStack(logger *log.Logger, cacheHandle *cacheHandle) {
 	})
 	a.sessions = sessions
 
-	a.users = serviceuser.NewUserService(a.db, serviceuser.UserServiceOptions{
-		Tokens:   tokens,
-		Sessions: sessions,
-		Logger:   logger.Logger,
-	})
-
 	guard := serviceauth.NewLoginGuard(
 		cacheHandle.get,
 		func() int { return a.settings.Snapshot().Access.LoginFailLimit },
@@ -235,6 +229,13 @@ func (a *app) initAuthStack(logger *log.Logger, cacheHandle *cacheHandle) {
 		logger.Logger,
 	)
 	a.guard = guard
+
+	a.users = serviceuser.NewUserService(a.db, serviceuser.UserServiceOptions{
+		Tokens:   tokens,
+		Sessions: sessions,
+		Guard:    guard,
+		Logger:   logger.Logger,
+	})
 
 	a.auth = serviceauth.NewAuthService(a.db, serviceauth.AuthOptions{
 		// LDAP 是 T0 热生效设置，认证器必须跟着设置快照走，启动时冻住就成假开关。

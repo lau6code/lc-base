@@ -38,6 +38,23 @@ type S3 struct {
 	log     *slog.Logger
 }
 
+// s3Credentials 解析 S3 凭据：两把钥匙都填用静态凭据，都留空走环境变量与实例角色链，
+// 只填一把是配置错误（minio-go 遇到 nil Creds 会在首次请求时解引用空指针）。
+func s3Credentials(accessKey, secretKey string) (*credentials.Credentials, error) {
+	switch {
+	case accessKey != "" && secretKey != "":
+		return credentials.NewStaticV4(accessKey, secretKey, ""), nil
+	case accessKey != "" || secretKey != "":
+		return nil, fmt.Errorf("storage.s3.access_key 与 storage.s3.secret_key 必须同时配置或同时留空")
+	default:
+		return credentials.NewChainCredentials([]credentials.Provider{
+			&credentials.EnvAWS{},
+			&credentials.EnvMinio{},
+			&credentials.IAM{},
+		}), nil
+	}
+}
+
 // 抽成接口只为测试注入假实现。
 type objectStore interface {
 	put(ctx context.Context, bucket, key string, r io.Reader, size int64) error
@@ -55,13 +72,15 @@ func NewS3(o S3Options) (*S3, error) {
 	if err != nil {
 		return nil, err
 	}
+	creds, err := s3Credentials(o.AccessKey, o.SecretKey)
+	if err != nil {
+		return nil, err
+	}
 	opts := &minio.Options{
 		Secure:       secure,
 		Region:       o.Region,
 		BucketLookup: bucketLookup(o.PathStyle),
-	}
-	if o.AccessKey != "" || o.SecretKey != "" {
-		opts.Creds = credentials.NewStaticV4(o.AccessKey, o.SecretKey, "")
+		Creds:        creds,
 	}
 	client, err := minio.New(host, opts)
 	if err != nil {

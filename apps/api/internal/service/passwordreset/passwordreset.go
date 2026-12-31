@@ -270,57 +270,54 @@ func (s *Service) verifyCode(ctx context.Context, userID int64, code string) err
 	if !ok {
 		return faults.ErrPasswordResetExpired
 	}
-	attempts, err := s.attempts(ctx, idKey)
+	// 先原子占用一次尝试额度：并发请求各自拿到不同序号，超过上限的直接作废，不能同时比对。
+	attempts, err := s.bumpAttempts(ctx, idKey)
 	if err != nil {
 		return err
 	}
-	if attempts >= maxCodeAttempts {
+	if attempts > maxCodeAttempts {
 		if err := backend.Delete(ctx, cacheKeyCodePrefix+idKey); err != nil {
 			return fmt.Errorf("%w: 作废重置码: %w", faults.ErrPasswordResetUnavailable, err)
 		}
 		return faults.ErrPasswordResetExpired
 	}
 	if subtle.ConstantTimeCompare(raw, []byte(strings.TrimSpace(code))) != 1 {
-		if err := s.recordFailure(ctx, idKey); err != nil {
-			return err
-		}
 		return faults.ErrPasswordResetInvalid
 	}
+	// 校验通过即清掉计数，后续改密失败重试不消耗额度。
+	if err := backend.Delete(ctx, cacheKeyAttemptsPrefix+idKey); err != nil {
+		return fmt.Errorf("%w: 清空重置码试错次数: %w", faults.ErrPasswordResetUnavailable, err)
+	}
 	return nil
 }
 
-func (s *Service) attempts(ctx context.Context, idKey string) (int, error) {
+// bumpAttempts 原子累加重置码试错次数并返回累加后的值。
+func (s *Service) bumpAttempts(ctx context.Context, idKey string) (int, error) {
 	backend := s.backend()
-	raw, ok, err := backend.Get(ctx, cacheKeyAttemptsPrefix+idKey)
-	if err != nil {
-		return 0, fmt.Errorf("%w: 读试错次数: %w", faults.ErrPasswordResetUnavailable, err)
-	}
-	if !ok {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(string(raw))
-	if err != nil {
-		// 计数坏了不该把人永久锁在门外，按 0 次处理；最多多试几次。
-		s.logger.Warn("重置码试错次数读不出来，按 0 次处理", "err", err)
-		return 0, nil
-	}
-	return n, nil
-}
-
-func (s *Service) recordFailure(ctx context.Context, idKey string) error {
-	backend := s.backend()
-	attempts, err := s.attempts(ctx, idKey)
-	if err != nil {
-		return err
-	}
 	ttl, err := s.codeTTL()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if err := backend.Set(ctx, cacheKeyAttemptsPrefix+idKey, []byte(strconv.Itoa(attempts+1)), ttl); err != nil {
-		return fmt.Errorf("%w: 记录试错次数: %w", faults.ErrPasswordResetUnavailable, err)
+	attempts := 0
+	err = backend.Update(ctx, cacheKeyAttemptsPrefix+idKey,
+		func(old []byte, ok bool) ([]byte, time.Duration, error) {
+			attempts = 0
+			if ok {
+				n, err := strconv.Atoi(string(old))
+				if err != nil {
+					// 计数坏了不该把人永久锁在门外，按 0 次处理；最多多试几次。
+					s.logger.Warn("重置码试错次数读不出来，按 0 次处理", "err", err)
+				} else {
+					attempts = n
+				}
+			}
+			attempts++
+			return []byte(strconv.Itoa(attempts)), ttl, nil
+		})
+	if err != nil {
+		return 0, fmt.Errorf("%w: 记录试错次数: %w", faults.ErrPasswordResetUnavailable, err)
 	}
-	return nil
+	return attempts, nil
 }
 
 func (s *Service) sendMail(ctx context.Context, to, code string, ttl time.Duration, cfg mail.Config) error {

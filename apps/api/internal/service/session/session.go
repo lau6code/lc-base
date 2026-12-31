@@ -22,8 +22,7 @@ import (
 )
 
 const (
-	cacheKeySessionEpochPrefix  = "jwt-session-epoch:"
-	cacheKeyActiveSessionPrefix = "jwt-active-session:"
+	cacheKeySessionEpochPrefix = "jwt-session-epoch:"
 
 	sessionSecretBytes = 32
 	sessionIDBytes     = 16
@@ -110,7 +109,7 @@ func (s *SessionService) multiSessionAllowed() bool {
 	return s.allowMultiSession()
 }
 
-// Issue 签发新会话 token；单端模式下清空该用户的密钥包，并把活跃 sid 指向新会话。
+// Issue 签发新会话 token；单端模式下清空该用户的密钥包，并把活跃 sid 指向新会话（与密钥条目同次原子写入）。
 func (s *SessionService) Issue(ctx context.Context, userID int64, passwordHash string) (string, time.Duration, error) {
 	ttl, _, err := s.config()
 	if err != nil {
@@ -134,21 +133,19 @@ func (s *SessionService) Issue(ctx context.Context, userID int64, passwordHash s
 	}
 	multi := s.multiSessionAllowed()
 	now := s.now()
-	// 清包与写新会话条目合成一次读改写，避免中间被插入时留下不该存在的会话密钥。
-	if err := updateSecretBundle(ctx, c, userID, ttl, now, func(bundle secretBundle) (secretBundle, error) {
+	// 清包、写新会话条目与活跃 sid 合成一次读改写，避免并发登录把活跃 sid 与密钥包写散。
+	if err := updateSecretBundle(ctx, c, userID, ttl, now, func(bundle *secretBundle) error {
 		if !multi {
 			// 单端模式整包清空，避免多端模式残留的密钥在切回多端后复活。
-			bundle = secretBundle{}
+			bundle.Sessions = map[string]secretEntry{}
+			bundle.ActiveSID = sid
+		} else {
+			bundle.ActiveSID = ""
 		}
-		bundle[sid] = secretEntry{Secret: encodeSecret(secret), ExpiresAt: now.Add(ttl).Unix()}
-		return bundle, nil
+		bundle.Sessions[sid] = secretEntry{Secret: encodeSecret(secret), ExpiresAt: now.Add(ttl).Unix()}
+		return nil
 	}); err != nil {
 		return "", 0, err
-	}
-	if !multi {
-		if err := c.Set(ctx, activeSessionKey(userID), []byte(sid), ttl); err != nil {
-			return "", 0, fmt.Errorf("%w: 写活跃会话: %v", faults.ErrSessionUnavailable, err)
-		}
 	}
 	token, err := signSessionWithSID(secret, userID, sid, epoch, passwordHash, ttl, now)
 	if err != nil {
@@ -185,7 +182,7 @@ func (s *SessionService) authenticate(ctx context.Context, raw string, allowRene
 		return nil, faults.ErrInvalidSession
 	}
 	now := s.now()
-	secret, ok, err := readSecret(ctx, c, unverified.Sub, unverified.Sid, now)
+	secret, activeSID, ok, err := readSecret(ctx, c, unverified.Sub, unverified.Sid, now)
 	if err != nil {
 		return nil, err
 	}
@@ -200,14 +197,8 @@ func (s *SessionService) authenticate(ctx context.Context, raw string, allowRene
 		return nil, err
 	}
 	multi := s.multiSessionAllowed()
-	if !multi {
-		active, ok, err := c.Get(ctx, activeSessionKey(claims.Sub))
-		if err != nil {
-			return nil, fmt.Errorf("%w: 读活跃会话: %v", faults.ErrSessionUnavailable, err)
-		}
-		if !ok || string(active) != claims.Sid {
-			return nil, faults.ErrInvalidSession
-		}
+	if !multi && activeSID != claims.Sid {
+		return nil, faults.ErrInvalidSession
 	}
 	u, err := s.db.UserByID(ctx, claims.Sub)
 	if err != nil {
@@ -230,7 +221,7 @@ func (s *SessionService) authenticate(ctx context.Context, raw string, allowRene
 	if remaining >= threshold {
 		return auth, nil
 	}
-	renewed, err := s.renew(ctx, c, claims, u.PasswordHash, ttl, multi, now)
+	renewed, err := s.renew(ctx, c, claims, secret, u.PasswordHash, ttl, now)
 	if err != nil {
 		return nil, err
 	}
@@ -240,31 +231,39 @@ func (s *SessionService) authenticate(ctx context.Context, raw string, allowRene
 }
 
 func (s *SessionService) renew(
-	ctx context.Context, c cache.Cache, claims *crypto.JWTClaims,
-	passwordHash string, ttl time.Duration, multi bool, now time.Time,
+	ctx context.Context, c cache.Cache, claims *crypto.JWTClaims, oldSecret []byte,
+	passwordHash string, ttl time.Duration, now time.Time,
 ) (string, error) {
 	newSecret, err := randomBytes(sessionSecretBytes)
 	if err != nil {
 		return "", fmt.Errorf("生成续签密钥: %w", err)
 	}
-	// 续签只换密钥，sid 不变：包里该 sid 的条目被新密钥覆盖。
-	if err := updateSecretBundle(ctx, c, claims.Sub, ttl, now, func(bundle secretBundle) (secretBundle, error) {
-		if _, found := bundle[claims.Sid]; !found {
+	oldEncoded := encodeSecret(oldSecret)
+	// 续签只换密钥，sid 不变：仅在当前密钥仍是本次验签用的旧密钥时才覆盖，
+	// 并发续签由先写入者胜出，后到者不覆盖新密钥，避免旧响应写回后 Cookie 失效。
+	if err := updateSecretBundle(ctx, c, claims.Sub, ttl, now, func(bundle *secretBundle) error {
+		entry, found := bundle.Sessions[claims.Sid]
+		if !found {
 			// 期间这个会话已经被吊销，重新写回去等于把已吊销的会话复活。
-			return nil, faults.ErrInvalidSession
+			return faults.ErrInvalidSession
 		}
-		// 新 token 的有效期是签发时刻起算，条目的到期时间跟着新的有效期走。
-		bundle[claims.Sid] = secretEntry{Secret: encodeSecret(newSecret), ExpiresAt: now.Add(ttl).Unix()}
-		return bundle, nil
+		if entry.Secret == oldEncoded {
+			// 新 token 的有效期是签发时刻起算，条目的到期时间跟着新的有效期走。
+			bundle.Sessions[claims.Sid] = secretEntry{Secret: encodeSecret(newSecret), ExpiresAt: now.Add(ttl).Unix()}
+		}
+		return nil
 	}); err != nil {
 		return "", err
 	}
-	if !multi {
-		if err := c.Set(ctx, activeSessionKey(claims.Sub), []byte(claims.Sid), ttl); err != nil {
-			return "", fmt.Errorf("%w: 刷新活跃会话: %v", faults.ErrSessionUnavailable, err)
-		}
+	// 读回当前生效的密钥签发：并发续签时用胜出者的密钥，返回的 token 与库里一致。
+	activeSecret, _, ok, err := readSecret(ctx, c, claims.Sub, claims.Sid, now)
+	if err != nil {
+		return "", err
 	}
-	token, err := signSessionWithSID(newSecret, claims.Sub, claims.Sid, claims.Ue, passwordHash, ttl, now)
+	if !ok {
+		return "", faults.ErrInvalidSession
+	}
+	token, err := signSessionWithSID(activeSecret, claims.Sub, claims.Sid, claims.Ue, passwordHash, ttl, now)
 	if err != nil {
 		return "", err
 	}
@@ -286,7 +285,7 @@ func (s *SessionService) Revoke(ctx context.Context, raw string) error {
 		return nil
 	}
 	now := s.now()
-	secret, ok, err := readSecret(ctx, c, unverified.Sub, unverified.Sid, now)
+	secret, _, ok, err := readSecret(ctx, c, unverified.Sub, unverified.Sid, now)
 	if err != nil {
 		return err
 	}
@@ -301,20 +300,14 @@ func (s *SessionService) Revoke(ctx context.Context, raw string) error {
 	if err != nil {
 		return err
 	}
-	if err := updateSecretBundle(ctx, c, claims.Sub, ttl, now, func(bundle secretBundle) (secretBundle, error) {
-		delete(bundle, claims.Sid)
-		return bundle, nil
+	if err := updateSecretBundle(ctx, c, claims.Sub, ttl, now, func(bundle *secretBundle) error {
+		delete(bundle.Sessions, claims.Sid)
+		if bundle.ActiveSID == claims.Sid {
+			bundle.ActiveSID = ""
+		}
+		return nil
 	}); err != nil {
 		return err
-	}
-	active, ok, err := c.Get(ctx, activeSessionKey(claims.Sub))
-	if err != nil {
-		return fmt.Errorf("%w: 读活跃会话: %v", faults.ErrSessionUnavailable, err)
-	}
-	if ok && string(active) == claims.Sid {
-		if err := c.Delete(ctx, activeSessionKey(claims.Sub)); err != nil {
-			return fmt.Errorf("%w: 删除活跃会话: %v", faults.ErrSessionUnavailable, err)
-		}
 	}
 	return nil
 }
@@ -404,9 +397,6 @@ func passwordFingerprint(secret []byte, passwordHash string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func activeSessionKey(userID int64) string {
-	return fmt.Sprintf("%s%d", cacheKeyActiveSessionPrefix, userID)
-}
 func epochKey(userID int64) string { return fmt.Sprintf("%s%d", cacheKeySessionEpochPrefix, userID) }
 
 func randomBytes(n int) ([]byte, error) {

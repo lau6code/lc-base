@@ -54,7 +54,7 @@ func (s *SetupService) Submit(ctx context.Context, in SetupInput) (SetupResult, 
 		return SetupResult{}, fmt.Errorf("初始化向导未接线完整（缺数据库句柄或设置管理器）")
 	}
 
-	digest, secretsKey, err := s.validateSubmitRequest(ctx, in)
+	digest, err := s.validateSubmitRequest(ctx, in)
 	if err != nil {
 		return SetupResult{}, err
 	}
@@ -63,6 +63,13 @@ func (s *SetupService) Submit(ctx context.Context, in SetupInput) (SetupResult, 
 	if err != nil {
 		return SetupResult{}, err
 	}
+
+	// 所有无副作用校验都通过后才派生并落盘配置密钥：失败请求不能污染未初始化实例。
+	secretsKey, err := s.ensureSecretsKey(in.BootstrapToken)
+	if err != nil {
+		return SetupResult{}, err
+	}
+	s.settings.SetSecretsKey(secretsKey)
 
 	cur := s.settings.Snapshot()
 	if err := s.switchDatabaseIfNeeded(ctx, cur, merged); err != nil {
@@ -98,52 +105,45 @@ func (s *SetupService) Submit(ctx context.Context, in SetupInput) (SetupResult, 
 	}, nil
 }
 
-func (s *SetupService) validateSubmitRequest(ctx context.Context, in SetupInput) (string, *secret.Key, error) {
+func (s *SetupService) validateSubmitRequest(ctx context.Context, in SetupInput) (string, error) {
 	// 令牌校验排在「已初始化」判定之前：令牌不匹配必须报令牌不匹配（令牌是唯一凭证）。
 	digest, err := s.checkBootstrapToken(ctx, in.BootstrapToken)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-
-	// 配置凭据密钥必须在写 YAML 与写存储配置之前派生落盘。
-	secretsKey, err := s.ensureSecretsKey(in.BootstrapToken)
-	if err != nil {
-		return "", nil, err
-	}
-	s.settings.SetSecretsKey(secretsKey)
 
 	// setup 端点初始化后必须整体关闭：它们能连任意目标，留着就是长期探测面。
 	initialized, err := s.isInitialized(ctx)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	if initialized {
-		return "", nil, fmt.Errorf("%w：setup 端点在实例初始化后关闭", faults.ErrSetupAlreadyDone)
+		return "", fmt.Errorf("%w：setup 端点在实例初始化后关闭", faults.ErrSetupAlreadyDone)
 	}
 
 	if err := validatePublicURL(in.PublicURL); err != nil {
-		return "", nil, err
+		return "", fmt.Errorf("%w: %w", faults.ErrInvalidUserInput, err)
 	}
 
 	if err := ValidateAdminCredentials(
 		in.AdminUsername, in.AdminPassword, in.AdminDisplayName, in.AdminEmail,
 	); err != nil {
-		return "", nil, err
+		return "", fmt.Errorf("%w: %w", faults.ErrInvalidUserInput, err)
 	}
-	return digest, secretsKey, nil
+	return digest, nil
 }
 
 func (s *SetupService) mergeAndValidateConfig(in SetupInput) (*config.Config, []IgnoredEnvPinnedItem, error) {
 	merged, ignored, err := s.mergeConfig(in)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", faults.ErrInvalidUserInput, err)
 	}
 	if err := config.Validate(merged); err != nil {
-		return nil, nil, fmt.Errorf("合成后的配置不自洽: %w", err)
+		return nil, nil, fmt.Errorf("%w: 合成后的配置不自洽: %w", faults.ErrInvalidUserInput, err)
 	}
 	if merged.Storage.Driver == "local" && merged.Storage.Local.Root == "" {
 		// config.Validate 不管这条，但空根目录会让 storage.New 失败、实例起不来。
-		return nil, nil, fmt.Errorf("storage.local.root 不能为空")
+		return nil, nil, fmt.Errorf("%w: storage.local.root 不能为空", faults.ErrInvalidUserInput)
 	}
 	return merged, ignored, nil
 }
@@ -233,12 +233,15 @@ func (s *SetupService) mergeConfig(in SetupInput) (*config.Config, []IgnoredEnvP
 
 	changes, err := collectConfigChanges(in)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", faults.ErrInvalidUserInput, err)
 	}
 	for _, ch := range changes {
 		item, err := applyConfigChange(&cfg, ch)
 		if err != nil {
-			return nil, nil, err
+			if errors.Is(err, faults.ErrInvalidUserInput) {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("%w: %w", faults.ErrInvalidUserInput, err)
 		}
 		if item != nil {
 			ignored = append(ignored, *item)
@@ -582,7 +585,7 @@ func applyConfigChange(cfg *config.Config, ch configChange) (*IgnoredEnvPinnedIt
 	}
 	if ch.def != nil {
 		if err := servicesettings.ValidateSettingValue(*ch.def, ch.value); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", faults.ErrInvalidUserInput, err)
 		}
 		if err := servicesettings.SetFieldValue(f, *ch.def, ch.value); err != nil {
 			return nil, fmt.Errorf("设置项 %s: %w", ch.key, err)

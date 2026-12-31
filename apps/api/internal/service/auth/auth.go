@@ -317,6 +317,12 @@ func (s *AuthService) ChangeLocalPassword(ctx context.Context, userID int64, old
 		// 口令已改，吊销失败必须如实报出：旧令牌仍可用。
 		return 0, fmt.Errorf("%w: 用户 %d 的令牌未吊销: %w", faults.ErrPasswordChangedRevokeFailed, u.ID, err)
 	}
+	// 口令已换，旧登录失败计数不再有意义：不清理会让锁定中的用户在改密后仍被 login_locked 挡住。
+	if s.guard != nil {
+		if err := s.guard.Reset(ctx, u.Username); err != nil {
+			return 0, fmt.Errorf("清空用户 %d 的登录失败计数失败（口令已修改）: %w", u.ID, err)
+		}
+	}
 	return n, nil
 }
 

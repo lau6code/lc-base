@@ -163,12 +163,15 @@ HasRole(ctx, userID, roleKey) (bool, error)
 
 - **只有「口令不对」计入**：账号被禁用、LDAP 不可达这些不是用户猜错了口令，
   算进去会让正常运维操作把账号锁住。
-- 登录成功后清除该账号的登录失败计数：之前数的是连续输错次数，口令对了就重新开始。
+- 登录成功、自助改密成功、管理员重置口令或邮件重置口令成功后清除该账号的登录失败计数：
+  之前数的是连续输错次数，口令对了就重新开始，改完口令也不该继续被旧锁定挡住。
 - 锁定期单独回 `401` + `login_locked`（见 [07-api.md](./07-api.md) §1）：
   说成「口令错误」会让人以为是自己输错了，反复重试只会越锁越久。
   不存在的用户名同样累计并被锁，所以这个提示**不暴露账号是否存在**——
   存在的账号与不存在的账号达到阈值后行为一致。
-- 计数只按**账号**维度，存在缓存里；来源 IP 只记进操作审计，供事后追溯。
+- 计数只按**账号**维度，存在缓存里；账号键先做大小写与首尾空白规范化，
+  避免 MySQL / LDAP 不区分大小写时 `admin` / `Admin` 变体各自计数绕过锁定；
+  来源 IP 只记进操作审计，供事后追溯。
 - 被锁用户可由管理员重置恢复：`POST /api/v1/users/{id}/login-failures/reset`
   （见 [07-api.md](./07-api.md) §5.6）清除该账号的失败计数；
   `GET /api/v1/users` 的每个用户带 `login_locked_until` 供管理员查看锁定状态。
@@ -285,6 +288,7 @@ HasRole(ctx, userID, roleKey) (bool, error)
   发信失败是服务故障，不是用户猜错口令，因此**不计入登录失败退避**（§4）。
 - ⚠️ 二次认证的失败**一律不计入**登录失败退避：口令已经对了，
   失败在第二道门上，算进退避只会让正常运维操作把账号锁住。
+  TOTP 另有自己的失败计数与锁定，见 §5.5。
 
 ### 5.5 TOTP
 
@@ -292,6 +296,8 @@ HasRole(ctx, userID, roleKey) (bool, error)
 `apps/api/internal/totp`。
 
 - 校验接受当前时间步 **±1** 个窗口（容忍时钟漂移）。
+- 单个账号连续错 **5 次**后进入退避锁定（60 秒起步、每次翻倍、封顶 15 分钟），
+  独立于登录失败退避；任一校验成功即清零计数。
 - 密钥**密文落库**（`users.mfa_secret`，AAD 是 `user-mfa:<userID>`），
   库被读走也拿不到可直接用的密钥。
 - 绑定流程里的密钥只在**短命令牌**里存在，确认绑定后随令牌一起消失。
@@ -344,13 +350,14 @@ Cookie: lc_session=<JWT>; HttpOnly; SameSite=Lax; Path=/; Max-Age=<jwt_ttl_secon
 1. 解出 `sid` 与 `sub`，从该用户的密钥包 `jwt-user-secrets:<sub>` 里取这个 `sid` 的密钥（缺失按无效会话处理）
 2. 校验 HS256 签名、`exp`、声明完整性
 3. 比对用户会话纪元 `jwt-session-epoch:<userID>` 的 `ue`
-4. 单端模式下要求 token 的 `sid` 等于 `jwt-active-session:<userID>` 且该记录存在
+4. 单端模式下要求 token 的 `sid` 等于密钥包里的活跃 `sid`（与密钥条目同一次原子读改写维护）
 5. 查库确认用户存在且未禁用
 6. 比对 `pwv`（改密即失效）
 
 剩余有效期小于 `core.jwt_renew_threshold_seconds`（默认 30 分钟，必须大于 0 且小于 `core.jwt_ttl_seconds`）时：
 
-- 为该 `sid` **轮换签名密钥**（在密钥包里用新随机值覆盖该 sid 的条目并刷新 TTL）
+- 为该 `sid` **轮换签名密钥**（仅当包内该 sid 的密钥仍是本次验签用的旧密钥时覆盖并刷新 TTL；
+  并发续签由先写入者更新，后到者用当前生效密钥签发，不会覆盖新密钥）
 - 用新密钥签发新 JWT（新 `jti`、`iat=now`、`exp=now+TTL`）
 - 响应写回新的 `lc_session` Cookie（`Max-Age` 为新有效期）
 
@@ -365,7 +372,7 @@ Cookie: lc_session=<JWT>; HttpOnly; SameSite=Lax; Path=/; Max-Age=<jwt_ttl_secon
 
 ### 6.3 登出
 
-`POST /api/v1/auth/logout` 从该用户的密钥包里删掉该 `sid` 的条目（并使匹配的活跃会话记录失效），再清 Cookie。
+`POST /api/v1/auth/logout` 从该用户的密钥包里原子删掉该 `sid` 的条目（若它是活跃 sid 则一并清空），再清 Cookie。
 缓存写失败回 `503` 且不清 Cookie；Cookie 已无效时幂等回 `204`。
 
 ### 6.4 多端登录与全部吊销
@@ -375,19 +382,22 @@ Cookie: lc_session=<JWT>; HttpOnly; SameSite=Lax; Path=/; Max-Age=<jwt_ttl_secon
 | 值 | 行为 |
 |---|---|
 | `true` | 每次登录独立创建 `sid`，互不影响；续签/登出只影响当前 `sid` |
-| `false` | 登录时清空该用户的会话密钥包并写入新的 `jwt-active-session:<userID>`；验签要求 `sid` 与活跃记录一致且记录存在，把其他地方已登录的会话挤下线 |
+| `false` | 登录时清空该用户的会话密钥包并写入新的活跃 `sid`（与密钥条目同包、同次原子写）；验签要求 `sid` 等于活跃 `sid`，把其他地方已登录的会话挤下线 |
 
 - 禁用账号、管理员重置二次认证：`SessionService.RevokeAll` 删除 `jwt-user-secrets:<userID>`（该用户全部会话密钥）与 `jwt-session-epoch:<userID>`，该用户全部会话立即失效；之后重新登录会生成新纪元。
 - 改密 / 管理员重置口令：`users.password_hash` 变化使 `pwv` 失配，旧 JWT 全部立即失效；
   同时删掉该用户的会话密钥包，签名密钥本身不留存。
-- 从多端切到单端时，没有活跃记录的旧 token 直接按无效处理（需要重新登录）。
+- 从多端切到单端时，没有活跃 `sid` 的旧 token 直接按无效处理（需要重新登录）。
 
 ### 6.5 会话密钥的存储形态
 
 会话密钥按**用户**归拢存放，不是按 `sid` 平铺：
 
 ```
-jwt-user-secrets:<userID> = { "<sid>": { "secret": "<32 字节密钥的 base64>", "expires_at": <unix 秒> }, ... }
+jwt-user-secrets:<userID> = {
+  "active_sid": "<单端模式的活跃 sid，多端模式为空>",
+  "sessions": { "<sid>": { "secret": "<32 字节密钥的 base64>", "expires_at": <unix 秒> }, ... }
+}
 ```
 
 这样 `RevokeAll` 一次删除就能把这个用户**全部**会话密钥清干净，而不只是让旧 token 校验不过——
@@ -407,9 +417,8 @@ Redis 用 `WATCH` + `MULTI/EXEC`，进程内后端用已有的互斥锁。直接
 为什么不用整包 TTL 就算了：多端下用户持续登录时包只增不减，单个早该过期的会话的密钥会一直留着；
 条目独立过期才能让"用完就走的会话"自然消失。
 
-**单端模式**：签发时**清空整个包**再写新会话。旧实现只删"上次活跃 sid"，
-从多端切到单端时其余 sid 的密钥会残留——将来管理员把 `access.allow_multi_session` 切回 true，
-这些被挤下线的会话会重新可用。单端本来就只允许一个会话，多余条目没有存在的理由。
+**单端模式**：签发时在同一次原子读改写里清空全部会话条目、写入新会话并把 `active_sid` 指向它；
+`active_sid` 与会话条目同包存储，避免活跃 sid 与密钥包分两次写导致并发登录互相覆盖。
 
 
 ## 7. 用户令牌
@@ -531,14 +540,14 @@ prefix = "lc_" + 编码结果前 6 位             // 展示用，如 lc_a1b2c3
 | `mfa:<token>` | 二次认证的预认证令牌（用户 id + 通道 + 绑定密钥） | 120s |
 | `email-code:<userID>` | 邮件验证码 | 300s |
 | `email-code-attempts:<userID>` | 邮件验证码的试错次数 | 300s |
+| `mfa-attempts:<userID>` | TOTP 验证码的失败次数与锁定截止时间（独立于登录失败计数） | 3600s |
 | `reset-code:<userID>` | 邮件重置口令的验证码 | 同 `twofactor.email_code_ttl_seconds`，见 [09-password-reset.md](./09-password-reset.md) §3 |
 | `reset-code-attempts:<userID>` | 邮件重置验证码的试错次数 | 同上 |
 | `reset-cooldown:<userID>` | 邮件重置的重发冷却占位 | 60s |
 | `login-fail:<sha256(用户名)>` | 登录失败计数与锁定截止时间 | 见 §4 |
 | `password-key` | 口令加密私钥（Redis 模式下是权威源，见 §9.5） | 不过期 |
-| `jwt-user-secrets:<userID>` | 该用户全部会话的 JWT 签名密钥（`sid → {密钥, 到期时间}`，见 §6.5）；续签覆盖对应条目、登出删单个条目、`RevokeAll` 删整个键 | JWT 有效期（兜底；条目另有各自到期时间） |
+| `jwt-user-secrets:<userID>` | 该用户全部会话的 JWT 签名密钥与单端活跃 sid（结构见 §6.5）；续签按条件覆盖对应条目、登出原子删单个条目、`RevokeAll` 删整个键 | JWT 有效期（兜底；条目另有各自到期时间） |
 | `jwt-session-epoch:<userID>` | 用户会话纪元；删键即吊销该用户全部会话 | 不过期 |
-| `jwt-active-session:<userID>` | 单端模式下的活跃会话 `sid` | JWT 有效期（续签刷新） |
 | `readyz` | 只读探活：`/readyz` 对缓存发一次 Get，键不存在也算通 | 无（从不写入） |
 
 **键名不带命名空间前缀**，命名空间由 Redis 后端的 `cache.redis.prefix`（默认 `lc:`）统一加。

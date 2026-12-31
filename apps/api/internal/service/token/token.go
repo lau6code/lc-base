@@ -166,7 +166,7 @@ func (s *UserTokenService) Verify(ctx context.Context, raw string) (*domain.User
 // resolveTokenExpiry 返回 nil 表示永久有效（落 NULL）；永久必须由用户显式选择，不给参数走系统默认 TTL，否则会意外发出永不过期的凭据。
 func resolveTokenExpiry(policy ExpiryPolicy, ttl time.Duration) (*int64, error) {
 	if policy.NeverExpires && policy.ExpiresAt != nil {
-		return nil, errors.New("不能同时指定失效时间和永久有效")
+		return nil, fmt.Errorf("%w: 不能同时指定失效时间和永久有效", faults.ErrInvalidUserInput)
 	}
 	if policy.NeverExpires {
 		return nil, nil
@@ -178,7 +178,7 @@ func resolveTokenExpiry(policy ExpiryPolicy, ttl time.Duration) (*int64, error) 
 		return &v, nil
 	}
 	if *policy.ExpiresAt <= now {
-		return nil, errors.New("失效时间必须晚于当前时间")
+		return nil, fmt.Errorf("%w: 失效时间必须晚于当前时间", faults.ErrInvalidUserInput)
 	}
 	v := *policy.ExpiresAt
 	return &v, nil

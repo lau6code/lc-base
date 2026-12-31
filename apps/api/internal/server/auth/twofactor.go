@@ -58,7 +58,7 @@ func (h *Handlers) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 	if challenge.Channel == servicetwofactor.TwoFactorChannelEmail {
 		err = h.TwoFactor.VerifyEmailCode(r.Context(), challenge.UserID, req.Code)
 	} else {
-		err = h.verifyTOTPForUser(r, challenge.UserID, req.Code)
+		err = h.TwoFactor.VerifyUserTOTP(r.Context(), challenge.UserID, req.Code)
 	}
 	if err != nil {
 		if name, nameErr := h.TwoFactor.Username(r.Context(), challenge.UserID); nameErr == nil {
@@ -157,24 +157,6 @@ func (h *Handlers) handleMFASetupConfirm(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	h.CompleteLogin(w, r, u)
-}
-
-func (h *Handlers) verifyTOTPForUser(r *http.Request, userID int64, code string) error {
-	secret, err := h.TwoFactor.LoadMFASecret(r.Context(), userID)
-	if err != nil {
-		if errors.Is(err, faults.ErrNotBound) {
-			return faults.ErrInvalidCode
-		}
-		return err
-	}
-	ok, err := h.TwoFactor.VerifyTOTPCode(r.Context(), secret, code)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return faults.ErrInvalidCode
-	}
-	return nil
 }
 
 func (h *Handlers) WriteTwoFAError(w http.ResponseWriter, r *http.Request, err error) {

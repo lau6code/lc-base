@@ -59,7 +59,7 @@ export const useAuthStore = defineStore('auth', {
       this.probeError = ''
     },
 
-    /** 会话失效（任意接口 401）：清空本地登录态。 */
+    /** 会话失效（401 + unauthenticated）：清空本地登录态。 */
     sessionExpired() {
       this.user = null
       this.probeError = ''

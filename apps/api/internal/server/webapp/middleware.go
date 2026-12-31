@@ -184,9 +184,13 @@ func (a *App) resolveIdentity(ctx context.Context, r *http.Request) (*domain.Use
 		if err == nil {
 			return u, tok.Scope, nil, nil
 		}
-		// 令牌无效按未登录处理，由 requireLogin/requireRole 判 401/403；原因只进日志不进响应体。
-		a.Logger.Debug("Bearer 令牌无效，按未登录处理", "err", err)
-		return nil, "", nil, nil
+		if errors.Is(err, faults.ErrInvalidToken) {
+			// 令牌无效按未登录处理，由 requireLogin/requireRole 判 401/403；原因只进日志不进响应体。
+			a.Logger.Debug("Bearer 令牌无效，按未登录处理", "err", err)
+			return nil, "", nil, nil
+		}
+		// 查库失败等服务故障必须交给上层回 503，不能伪装成未登录。
+		return nil, "", nil, err
 	}
 	cookie, err := r.Cookie(a.CookieName)
 	if err != nil || cookie.Value == "" {

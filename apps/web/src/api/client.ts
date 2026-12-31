@@ -36,8 +36,10 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
   unauthorizedHandler = handler
 }
 
+// 只有明确的会话失效错误码才算登出信号：401 还承载口令错、旧口令错等业务失败，
+// 按状态码一律登出会让仍在登录态的请求被误踢回登录页。
 function notifyUnauthorized(err: ApiError): void {
-  if (err.status === 401) unauthorizedHandler?.()
+  if (err.status === 401 && err.code === 'unauthenticated') unauthorizedHandler?.()
 }
 
 async function send(path: string, options: RequestOptions): Promise<Response> {

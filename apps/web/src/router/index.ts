@@ -130,8 +130,8 @@ export function applyDocumentTitle(titleKey: unknown) {
   document.title = system.title ? `${routeTitle} · ${system.title}` : routeTitle
 }
 
-// 会话失效（任意接口回 401）→ 清登录态并回登录页，回来后从 redirect 继续原来的页面。
-// 登录页自己的 401 是「口令错」，不算会话失效；首次探测阶段（initialized=false）
+// 会话失效（401 且 error.code=unauthenticated）→ 清登录态并回登录页，回来后从 redirect 继续原来的页面。
+// 登录页的凭据错误、改密的旧口令错误等 401 都不是会话失效；首次探测阶段（initialized=false）
 // 的 401 是「未登录」，由上面的路由守卫处理。
 setUnauthorizedHandler(() => {
   const auth = useAuthStore()

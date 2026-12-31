@@ -28,23 +28,31 @@ const AdminRoleKey = "admin"
 const DefaultUserRoleKey = "user"
 
 // UserService 是业务规则的唯一定义处：HTTP handler 与 admin CLI 共用，避免 CLI 绕过守卫。
+// LoginFailureGuard 是登录失败计数的清理接口；user 包不能反向依赖 auth（auth 已依赖 user）。
+type LoginFailureGuard interface {
+	Reset(ctx context.Context, username string) error
+}
+
 type UserService struct {
 	db       *store.DB
 	tokens   *servicetoken.UserTokenService
 	sessions *servicesession.SessionService
+	guard    LoginFailureGuard
 	logger   *slog.Logger
 }
 
 type UserServiceOptions struct {
 	// Tokens 用于重置口令后吊销全部令牌；可为 nil，但需要吊销时返回 faults.ErrTokensUnavailable。
 	Tokens *servicetoken.UserTokenService
-	// Sessions 用于禁用账号、重置二次认证后吊销全部 Web 会话；可为 nil，但需要吊销时返回 faults.ErrSessionsUnavailable。
+	// Sessions 用于禁用账号、重置二次认证、重置口令后吊销全部 Web 会话；可为 nil，但需要吊销时返回 faults.ErrSessionsUnavailable。
 	Sessions *servicesession.SessionService
-	Logger   *slog.Logger
+	// Guard 用于重置口令后清除登录失败计数；可为 nil，但接线缺失时不会清理。
+	Guard  LoginFailureGuard
+	Logger *slog.Logger
 }
 
 func NewUserService(db *store.DB, o UserServiceOptions) *UserService {
-	return &UserService{db: db, tokens: o.Tokens, sessions: o.Sessions, logger: o.Logger}
+	return &UserService{db: db, tokens: o.Tokens, sessions: o.Sessions, guard: o.Guard, logger: o.Logger}
 }
 
 type CreateUserInput struct {
@@ -287,11 +295,14 @@ func (s *UserService) Delete(ctx context.Context, id int64, byUserID int64) erro
 	})
 }
 
-// ResetPassword 由管理员重置本地用户口令并吊销其全部令牌。
+// ResetPassword 由管理员重置本地用户口令，吊销其全部会话与令牌并清空登录失败计数。
 func (s *UserService) ResetPassword(ctx context.Context, id int64, newPassword string, actorID *int64) error {
-	// 令牌服务缺失时先失败：没吊销就改口令比不改更糟。
+	// 吊销依赖缺失时先失败：没吊销就改口令比不改更糟。
 	if s.tokens == nil {
 		return fmt.Errorf("%w: 用户 %d 的口令没有被重置", faults.ErrTokensUnavailable, id)
+	}
+	if s.sessions == nil {
+		return fmt.Errorf("%w: 用户 %d 的口令没有被重置", faults.ErrSessionsUnavailable, id)
 	}
 
 	u, err := s.db.UserByID(ctx, id)
@@ -328,8 +339,18 @@ func (s *UserService) ResetPassword(ctx context.Context, id int64, newPassword s
 		}
 		return fmt.Errorf("更新用户 %d 的口令: %w", id, err)
 	}
+	// 口令已改，必须立刻清掉会话与令牌，否则旧凭据仍可用。
+	if err := s.sessions.RevokeAll(ctx, id); err != nil {
+		return fmt.Errorf("%w: 用户 %d 的 Web 会话未吊销: %w", faults.ErrPasswordChangedRevokeFailed, id, err)
+	}
 	if _, err := s.tokens.RevokeAll(ctx, id); err != nil {
-		return fmt.Errorf("重置口令后吊销用户 %d 的令牌失败（口令已改）: %w", id, err)
+		return fmt.Errorf("%w: 用户 %d 的令牌未吊销: %w", faults.ErrPasswordChangedRevokeFailed, id, err)
+	}
+	// 口令已换，旧登录失败计数不再有意义：不清理会让刚重置完的用户仍被 login_locked 挡住。
+	if s.guard != nil {
+		if err := s.guard.Reset(ctx, u.Username); err != nil {
+			return fmt.Errorf("清空用户 %d 的登录失败计数失败（口令已重置）: %w", id, err)
+		}
 	}
 	return nil
 }

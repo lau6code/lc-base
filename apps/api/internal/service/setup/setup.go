@@ -178,6 +178,10 @@ func (s *SetupService) Status(ctx context.Context) (*SetupStatus, error) {
 		return nil, err
 	}
 	cfg := s.settings.Snapshot()
+	stepsCompleted, err := s.stepsCompleted(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
 	st := &SetupStatus{
 		Initialized:           initialized,
 		SetupAvailable:        !initialized,
@@ -187,7 +191,7 @@ func (s *SetupService) Status(ctx context.Context) (*SetupStatus, error) {
 		StorageDriver:         cfg.Storage.Driver,
 		CacheDriver:           cfg.Cache.Driver,
 		EnvPinned:             envPinnedItems(cfg),
-		StepsCompleted:        s.stepsCompleted(ctx, cfg),
+		StepsCompleted:        stepsCompleted,
 	}
 	if cfg.Cache.Driver == "redis" {
 		db := cfg.Cache.Redis.DB
@@ -198,7 +202,8 @@ func (s *SetupService) Status(ctx context.Context) (*SetupStatus, error) {
 
 // 判定口径是配置本身（admin 例外查库）：database 有路径/主机库名；cache local 或有地址；storage 根目录/db/桶名；
 // ldap 未启用或有 URL；mail 全空或 host+发件人都填。
-func (s *SetupService) stepsCompleted(ctx context.Context, cfg *config.Config) []string {
+// 查库失败必须返回错误，不能当成「还没有管理员」静默漏掉步骤。
+func (s *SetupService) stepsCompleted(ctx context.Context, cfg *config.Config) ([]string, error) {
 	out := []string{}
 	switch cfg.Database.Driver {
 	case "sqlite":
@@ -235,15 +240,16 @@ func (s *SetupService) stepsCompleted(ctx context.Context, cfg *config.Config) [
 	}
 	if s.db != nil {
 		n, err := s.db.CountEnabledAdmins(ctx)
-		// 表不存在 = 这个库一定没初始化过 → 还没有管理员，不是错误。
-		if err != nil && !store.IsTableMissing(err) {
-			return out
-		}
-		if err == nil && n > 0 {
+		if err != nil {
+			// 表不存在 = 这个库一定没初始化过 → 还没有管理员，不是错误。
+			if !store.IsTableMissing(err) {
+				return nil, fmt.Errorf("统计启用的管理员数: %w", err)
+			}
+		} else if n > 0 {
 			out = append(out, "admin")
 		}
 	}
-	return out
+	return out, nil
 }
 
 func envPinnedItems(cfg *config.Config) []EnvPinnedItem {

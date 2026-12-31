@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,7 +97,8 @@ func (g *LoginGuard) Check(ctx context.Context, username string) error {
 }
 
 // RecordFailure 记一次登录失败。
-// 已知限制：计数是非原子读改写，redis 多副本下并发失败会丢计数，削弱爆破防护。
+//
+// 计数用缓存的原子读改写：并发失败不能互相覆盖，否则锁定阈值会被绕过。
 func (g *LoginGuard) RecordFailure(ctx context.Context, username string) error {
 	if g == nil || g.cache == nil {
 		return nil
@@ -106,15 +108,25 @@ func (g *LoginGuard) RecordFailure(ctx context.Context, username string) error {
 		return nil
 	}
 	key := g.accountKey(username)
-	state, err := g.read(ctx, key)
+	err := g.cached().Update(ctx, key, func(old []byte, ok bool) ([]byte, time.Duration, error) {
+		state := loginFailState{}
+		if ok {
+			state = g.parseState(old, key)
+		}
+		state.Failures++
+		if state.Failures >= limit {
+			state.LockedUntil = time.Now().Add(g.backoff(state.Failures, limit)).Unix()
+		}
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return nil, 0, fmt.Errorf("序列化登录失败计数失败: %w", err)
+		}
+		return raw, g.stateTTL(), nil
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("写登录失败计数失败: %w", err)
 	}
-	state.Failures++
-	if state.Failures >= limit {
-		state.LockedUntil = time.Now().Add(g.backoff(state.Failures, limit)).Unix()
-	}
-	return g.write(ctx, key, state)
+	return nil
 }
 
 func (g *LoginGuard) RecordSuccess(ctx context.Context, username string) error {
@@ -173,8 +185,10 @@ func (g *LoginGuard) Inspect(ctx context.Context, username string) (LoginFailSta
 }
 
 // accountKey 用 sha256 摘要而不是明文账号名，避免 Redis 键泄露个人信息；命名空间前缀由缓存后端负责。
+// 账号先按大小写不敏感规范化：MySQL 排序规则与 LDAP 都不区分大小写，admin / Admin 是同一账号，
+// 不规范化会让大小写变体各自计数、绕过锁定。
 func (g *LoginGuard) accountKey(username string) string {
-	return "login-fail:" + hashKey(username)
+	return "login-fail:" + hashKey(strings.ToLower(strings.TrimSpace(username)))
 }
 
 func (g *LoginGuard) read(ctx context.Context, key string) (loginFailState, error) {
@@ -185,30 +199,27 @@ func (g *LoginGuard) read(ctx context.Context, key string) (loginFailState, erro
 	if !ok {
 		return loginFailState{}, nil
 	}
+	return g.parseState(raw, key), nil
+}
+
+// parseState 解析失败计数；存坏了按 0 次处理，但必须记日志。
+func (g *LoginGuard) parseState(raw []byte, key string) loginFailState {
 	var state loginFailState
 	if err := json.Unmarshal(raw, &state); err != nil {
-		// 计数存坏了按 0 次处理，但必须记日志。
 		if g.logger != nil {
 			g.logger.Error("登录失败计数解析失败，按 0 次处理", "key", key, "err", err)
 		}
-		return loginFailState{}, nil
+		return loginFailState{}
 	}
-	return state, nil
+	return state
 }
 
-func (g *LoginGuard) write(ctx context.Context, key string, state loginFailState) error {
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("序列化登录失败计数失败: %w", err)
-	}
+func (g *LoginGuard) stateTTL() time.Duration {
 	ttl := g.lockCap() * 2
 	if ttl < time.Hour {
 		ttl = time.Hour
 	}
-	if err := g.cached().Set(ctx, key, raw, ttl); err != nil {
-		return fmt.Errorf("写登录失败计数失败: %w", err)
-	}
-	return nil
+	return ttl
 }
 
 func (g *LoginGuard) cached() cache.Cache {

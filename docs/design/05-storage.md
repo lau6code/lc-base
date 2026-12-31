@@ -110,11 +110,13 @@ S3 兼容：MinIO / 阿里云 OSS / 腾讯云 COS / AWS S3 / Cloudflare R2。
   "region": "us-east-1",
   "bucket": "lc-base-files",
   "path_style": true,       // MinIO 必须 true；S3 通常 false
-  "access_key": "",         // 留空 = 走环境变量 LC_S3_ACCESS_KEY
-  "secret_key": ""          // 留空 = 走环境变量 LC_S3_SECRET_KEY
+  "access_key": "",         // 与 secret_key 同时留空 = 走环境变量 / 实例角色凭证链
+  "secret_key": ""
 }
 ```
 
+- 两把钥匙要么同时配置，要么同时留空：留空时按环境变量与实例角色（IAM）凭证链取凭据，
+  只填一把视为配置错误。
 - `secure` 由 endpoint 的 scheme 推导（`https` → true），**不单独配**——
   让用户再填一次就是两处可能打架的配置。
 - 对象键 `<摘要前两位>/<摘要>`，不带扩展名。

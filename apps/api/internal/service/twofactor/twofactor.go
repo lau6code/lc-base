@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -48,6 +49,17 @@ const (
 	cacheKeyChallengePrefix         = "mfa:"
 	cacheKeyEmailCodePrefix         = "email-code:"
 	cacheKeyEmailCodeAttemptsPrefix = "email-code-attempts:"
+	cacheKeyMFAAttemptsPrefix       = "mfa-attempts:"
+	// challengeConsumedMarker 原子替换已消费的挑战内容：并发消费只有一个能读到原值。
+	challengeConsumedMarker = "consumed"
+)
+
+const (
+	// TOTP 锁定从 60 秒起步按失败次数翻倍，封顶 15 分钟；与登录失败退避各自独立计数。
+	mfaLockBase = 60 * time.Second
+	mfaLockCap  = 15 * time.Minute
+	// 尝试计数 TTL 必须长于最长封顶锁定时长，成功的校验会立即删除。
+	mfaAttemptsTTL = time.Hour
 )
 
 var ()
@@ -195,18 +207,33 @@ func (t *TwoFactor) AttachSetupSecret(ctx context.Context, token, setupSecret st
 	return t.storeChallenge(ctx, token, c)
 }
 
-// ConsumeChallenge 消费预认证令牌；令牌单次使用，读出来就删掉。
+// ConsumeChallenge 消费预认证令牌；用原子读改写把内容替换成已消费标记，并发请求只有一个能拿到原 challenge。
 func (t *TwoFactor) ConsumeChallenge(ctx context.Context, token string) (Challenge, error) {
-	c, ok, err := t.readChallenge(ctx, token)
-	if err != nil {
-		return Challenge{}, err
-	}
-	if !ok {
+	if token == "" {
 		return Challenge{}, faults.ErrChallengeInvalid
 	}
-	if err := t.backend().Delete(ctx, cacheKeyChallengePrefix+token); err != nil {
-		// 删不掉就不能算已消费，否则同一个令牌能用两次。
-		return Challenge{}, fmt.Errorf("%w: 删除预认证令牌: %w", faults.ErrTwoFAUnavailable, err)
+	if t.backend() == nil {
+		return Challenge{}, fmt.Errorf("%w: 缓存不可用", faults.ErrTwoFAUnavailable)
+	}
+	var c Challenge
+	err := t.backend().Update(ctx, cacheKeyChallengePrefix+token,
+		func(old []byte, ok bool) ([]byte, time.Duration, error) {
+			if !ok || string(old) == challengeConsumedMarker {
+				return nil, 0, faults.ErrChallengeInvalid
+			}
+			if err := json.Unmarshal(old, &c); err != nil {
+				return nil, 0, fmt.Errorf("%w: 预认证令牌内容损坏: %w", faults.ErrTwoFAUnavailable, err)
+			}
+			return []byte(challengeConsumedMarker), challengeTTL, nil
+		})
+	if err != nil {
+		if errors.Is(err, faults.ErrChallengeInvalid) {
+			return Challenge{}, faults.ErrChallengeInvalid
+		}
+		if errors.Is(err, faults.ErrTwoFAUnavailable) {
+			return Challenge{}, err
+		}
+		return Challenge{}, fmt.Errorf("%w: 消费预认证令牌: %w", faults.ErrTwoFAUnavailable, err)
 	}
 	return c, nil
 }
@@ -243,7 +270,7 @@ func (t *TwoFactor) readChallenge(ctx context.Context, token string) (Challenge,
 	if err != nil {
 		return Challenge{}, false, fmt.Errorf("%w: 读预认证令牌: %w", faults.ErrTwoFAUnavailable, err)
 	}
-	if !ok {
+	if !ok || string(raw) == challengeConsumedMarker {
 		return Challenge{}, false, nil
 	}
 	var c Challenge
@@ -344,11 +371,12 @@ func (t *TwoFactor) VerifyEmailCode(ctx context.Context, userID int64, code stri
 	if !ok {
 		return faults.ErrCodeExpired
 	}
-	attempts, err := t.emailCodeAttempts(ctx, key)
+	// 先原子占用一次尝试额度：并发请求各自拿到不同序号，超过上限的直接作废，不能同时比对。
+	attempts, err := t.bumpEmailCodeAttempts(ctx, key)
 	if err != nil {
 		return err
 	}
-	if attempts >= maxCodeAttempts {
+	if attempts > maxCodeAttempts {
 		// 次数耗尽：连码一起作废，用户必须重新登录。
 		if err := t.backend().Delete(ctx, cacheKeyEmailCodePrefix+key); err != nil {
 			return fmt.Errorf("%w: 作废邮件验证码: %w", faults.ErrTwoFAUnavailable, err)
@@ -356,9 +384,6 @@ func (t *TwoFactor) VerifyEmailCode(ctx context.Context, userID int64, code stri
 		return faults.ErrCodeExpired
 	}
 	if subtle.ConstantTimeCompare(raw, []byte(strings.TrimSpace(code))) != 1 {
-		if err := t.recordEmailCodeFailure(ctx, key); err != nil {
-			return err
-		}
 		return faults.ErrInvalidCode
 	}
 	if err := t.backend().Delete(ctx, cacheKeyEmailCodePrefix+key); err != nil {
@@ -370,42 +395,154 @@ func (t *TwoFactor) VerifyEmailCode(ctx context.Context, userID int64, code stri
 	return nil
 }
 
-func (t *TwoFactor) emailCodeAttempts(ctx context.Context, key string) (int, error) {
-	raw, ok, err := t.backend().Get(ctx, cacheKeyEmailCodeAttemptsPrefix+key)
-	if err != nil {
-		return 0, fmt.Errorf("%w: 读验证码尝试次数: %w", faults.ErrTwoFAUnavailable, err)
-	}
-	if !ok {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(string(raw))
-	if err != nil {
-		// 计数坏了不该把人永久锁在门外，按 0 次处理并记日志；最多多试几次。
-		t.logger.Warn("验证码尝试次数读不出来，按 0 次处理", "err", err)
-		return 0, nil
-	}
-	return n, nil
-}
-
-func (t *TwoFactor) recordEmailCodeFailure(ctx context.Context, key string) error {
-	attempts, err := t.emailCodeAttempts(ctx, key)
-	if err != nil {
-		return err
-	}
-	attempts++
+// bumpEmailCodeAttempts 原子累加验证码尝试次数并返回累加后的值。
+func (t *TwoFactor) bumpEmailCodeAttempts(ctx context.Context, key string) (int, error) {
 	ttl, err := t.EmailCodeTTL(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if err := t.backend().Set(ctx, cacheKeyEmailCodeAttemptsPrefix+key,
-		[]byte(strconv.Itoa(attempts)), ttl); err != nil {
-		return fmt.Errorf("%w: 记录验证码尝试次数: %w", faults.ErrTwoFAUnavailable, err)
+	attempts := 0
+	err = t.backend().Update(ctx, cacheKeyEmailCodeAttemptsPrefix+key,
+		func(old []byte, ok bool) ([]byte, time.Duration, error) {
+			attempts = 0
+			if ok {
+				n, err := strconv.Atoi(string(old))
+				if err != nil {
+					// 计数坏了不该把人永久锁在门外，按 0 次处理并记日志；最多多试几次。
+					if t.logger != nil {
+						t.logger.Warn("验证码尝试次数读不出来，按 0 次处理", "err", err)
+					}
+				} else {
+					attempts = n
+				}
+			}
+			attempts++
+			return []byte(strconv.Itoa(attempts)), ttl, nil
+		})
+	if err != nil {
+		return 0, fmt.Errorf("%w: 记录验证码尝试次数: %w", faults.ErrTwoFAUnavailable, err)
 	}
-	return nil
+	return attempts, nil
 }
 
 func (t *TwoFactor) VerifyTOTPCode(ctx context.Context, secretValue, code string) (bool, error) {
 	return totp.Validate(secretValue, code, time.Now())
+}
+
+// VerifyUserTOTP 校验用户的 TOTP 验证码。
+//
+// 失败次数单独计数并退避锁定，成功后清零；不能计入登录失败退避（口令已经对了）。
+func (t *TwoFactor) VerifyUserTOTP(ctx context.Context, userID int64, code string) error {
+	if err := t.checkMFALocked(ctx, userID); err != nil {
+		return err
+	}
+	secret, err := t.LoadMFASecret(ctx, userID)
+	if err != nil {
+		if errors.Is(err, faults.ErrNotBound) {
+			return faults.ErrInvalidCode
+		}
+		return err
+	}
+	ok, err := t.VerifyTOTPCode(ctx, secret, code)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if err := t.recordMFAAttempt(ctx, userID); err != nil {
+			return err
+		}
+		return faults.ErrInvalidCode
+	}
+	if err := t.resetMFAAttempts(ctx, userID); err != nil {
+		return err
+	}
+	return nil
+}
+
+type mfaAttemptState struct {
+	Failures    int   `json:"failures"`
+	LockedUntil int64 `json:"locked_until"`
+}
+
+func mfaAttemptsKey(userID int64) string {
+	return cacheKeyMFAAttemptsPrefix + strconv.FormatInt(userID, 10)
+}
+
+func (t *TwoFactor) checkMFALocked(ctx context.Context, userID int64) error {
+	if t.backend() == nil {
+		return fmt.Errorf("%w: 缓存不可用", faults.ErrTwoFAUnavailable)
+	}
+	raw, ok, err := t.backend().Get(ctx, mfaAttemptsKey(userID))
+	if err != nil {
+		return fmt.Errorf("%w: 读二次认证尝试次数: %w", faults.ErrTwoFAUnavailable, err)
+	}
+	if !ok {
+		return nil
+	}
+	state := t.parseMFAAttempts(raw)
+	if state.LockedUntil > time.Now().Unix() {
+		return faults.ErrCodeExpired
+	}
+	return nil
+}
+
+func (t *TwoFactor) recordMFAAttempt(ctx context.Context, userID int64) error {
+	if t.backend() == nil {
+		return fmt.Errorf("%w: 缓存不可用", faults.ErrTwoFAUnavailable)
+	}
+	err := t.backend().Update(ctx, mfaAttemptsKey(userID),
+		func(old []byte, ok bool) ([]byte, time.Duration, error) {
+			state := mfaAttemptState{}
+			if ok {
+				state = t.parseMFAAttempts(old)
+			}
+			state.Failures++
+			if state.Failures >= maxCodeAttempts {
+				state.LockedUntil = time.Now().Add(mfaBackoff(state.Failures)).Unix()
+			}
+			raw, err := json.Marshal(state)
+			if err != nil {
+				return nil, 0, fmt.Errorf("%w: 序列化二次认证尝试次数: %w", faults.ErrTwoFAUnavailable, err)
+			}
+			return raw, mfaAttemptsTTL, nil
+		})
+	if err != nil {
+		return fmt.Errorf("%w: 记录二次认证尝试次数: %w", faults.ErrTwoFAUnavailable, err)
+	}
+	return nil
+}
+
+func (t *TwoFactor) resetMFAAttempts(ctx context.Context, userID int64) error {
+	if t.backend() == nil {
+		return fmt.Errorf("%w: 缓存不可用", faults.ErrTwoFAUnavailable)
+	}
+	if err := t.backend().Delete(ctx, mfaAttemptsKey(userID)); err != nil {
+		return fmt.Errorf("%w: 清空二次认证尝试次数: %w", faults.ErrTwoFAUnavailable, err)
+	}
+	return nil
+}
+
+// parseMFAAttempts 解析失败计数；存坏了按 0 次处理并记日志。
+func (t *TwoFactor) parseMFAAttempts(raw []byte) mfaAttemptState {
+	var state mfaAttemptState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		if t.logger != nil {
+			t.logger.Warn("二次认证尝试次数读不出来，按 0 次处理", "err", err)
+		}
+		return mfaAttemptState{}
+	}
+	return state
+}
+
+func mfaBackoff(failures int) time.Duration {
+	d := mfaLockBase
+	for i := maxCodeAttempts; i < failures; i++ {
+		d *= 2
+		if d >= mfaLockCap {
+			return mfaLockCap
+		}
+	}
+	return d
 }
 
 // BindTOTP 密钥密文落库，库被读走也拿不到可直接用的 TOTP 密钥。
